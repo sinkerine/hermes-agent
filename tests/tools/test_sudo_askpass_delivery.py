@@ -9,6 +9,7 @@ byte-for-byte the stdin form.
 """
 
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -770,7 +771,8 @@ def test_live_local_backend_noclobber_startup_keeps_caller_input(configured_pass
 
     fake = _write_fake_sudo(tmp_path / "bin")
     startup = tmp_path / "bash-env"
-    startup.write_text("set -C\n")
+    # The capability probe spawns a separate shell before replaying session exports.
+    startup.write_text("set -C\n" f"export PATH={shlex.quote(str(fake.parent))}:$PATH\n", encoding="utf-8")
     temp = tmp_path / "tmp"
     temp.mkdir()
     monkeypatch.setenv("TERMINAL_TEMP_DIR", str(temp))
