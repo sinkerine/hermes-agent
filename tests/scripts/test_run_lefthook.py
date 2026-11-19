@@ -47,6 +47,10 @@ def checkout(tmp_path: Path) -> Path:
     calls = tmp_path / "calls"
     _shim(tmp_path / "bin" / "uv", f'echo "uv $*" >> "{posix(calls)}"; exit 1')
     _shim(tmp_path / "bin" / "just", "exit 0")
+    for command in ("git", "sh", "uname", "tr", "sed", "dirname"):
+        executable = shutil.which(command)
+        assert executable is not None, f"test environment is missing {command}"
+        (tmp_path / "bin" / command).symlink_to(Path(executable).resolve())
     return root
 
 
