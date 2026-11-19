@@ -61,12 +61,12 @@ def test_project_slot_recalls_shared_and_project_on_each_followup(memory_turn, q
     agent, manager, events = memory_turn
     manager.add_provider(TurnRecordingProvider("project", events), slot="project")
     names = ["shared", "project"]
-    assert _memory_turn_start_and_prefetch(agent, "initial question") == "shared memories\n\nproject memories"
+    assert _memory_turn_start_and_prefetch(agent, "initial question", None, "") == "shared memories\n\nproject memories"
     assert events == expected_events(names, "initial question", 1)
     events.clear()
     agent._user_turn_count = 2
     assert is_trivial_prompt(query) is (query != "what do we know?")
-    assert _memory_turn_start_and_prefetch(agent, query) == "shared memories\n\nproject memories"
+    assert _memory_turn_start_and_prefetch(agent, query, None, "") == "shared memories\n\nproject memories"
     assert events == expected_events(names, query, 2)
 
 
@@ -81,7 +81,7 @@ def test_without_project_slot_preserves_trivial_gate(request, platform, service_
     agent, manager, events = request.getfixturevalue("memory_turn")
     assert manager.prefetch_every_turn is False
     agent.platform = platform
-    result = _memory_turn_start_and_prefetch(agent, query)
+    result = _memory_turn_start_and_prefetch(agent, query, None, "")
     if is_trivial_prompt(query):
         assert result == ""
         assert events == [("shared", "start", 1, query)]
@@ -96,10 +96,10 @@ def test_every_turn_capability_tracks_project_slot_add_and_drop(memory_turn):
     project = TurnRecordingProvider("project", events)
     manager.add_provider(project, slot="project")
     assert manager.prefetch_every_turn is True
-    assert _memory_turn_start_and_prefetch(agent, "next") == "shared memories\n\nproject memories"
+    assert _memory_turn_start_and_prefetch(agent, "next", None, "") == "shared memories\n\nproject memories"
     assert events == expected_events(["shared", "project"], "next", 1)
     manager._drop_provider(project)
     assert manager.prefetch_every_turn is False
     events.clear()
-    assert _memory_turn_start_and_prefetch(agent, "continue") == ""
+    assert _memory_turn_start_and_prefetch(agent, "continue", None, "") == ""
     assert events == [("shared", "start", 1, "continue")]

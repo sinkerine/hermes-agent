@@ -35,7 +35,11 @@ def event(content, event_id="$gallery", sender="@alice:example.org"):
 def setup_adapter(monkeypatch, data=None, require_mention=False):
     adapter = make_adapter(monkeypatch)
     adapter._require_mention = require_mention
-    adapter._client.download_media = AsyncMock(return_value=PNG) if data is None else AsyncMock(side_effect=data)
+    adapter._download_for_test = AsyncMock(return_value=PNG) if data is None else AsyncMock(side_effect=data)
+    async def download(_client, url, _limit):
+        return await adapter._download_for_test(url)
+
+    monkeypatch.setattr("plugins.platforms.matrix.adapter.download_mxc_capped", download)
     adapter._get_display_name = AsyncMock(side_effect=lambda room, user: user.split(":")[0][1:])
     adapter._resolve_message_context = AsyncMock(wraps=adapter._resolve_message_context)
     return adapter
@@ -96,7 +100,7 @@ async def test_routes_aliases_and_deduplicates(monkeypatch, msgtype):
     await adapter._on_room_message(incoming)
     await adapter._on_room_message(incoming)
     adapter.handle_message.assert_awaited_once()
-    adapter._client.download_media.assert_awaited_once()
+    adapter._download_for_test.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -108,7 +112,7 @@ async def test_routes_aliases_and_deduplicates(monkeypatch, msgtype):
 async def test_ignored_events_do_not_download(monkeypatch, content, sender):
     adapter = setup_adapter(monkeypatch)
     await adapter._on_room_message(event(content, sender=sender))
-    adapter._client.download_media.assert_not_awaited()
+    adapter._download_for_test.assert_not_awaited()
     adapter.handle_message.assert_not_awaited()
 
 
@@ -124,7 +128,7 @@ async def test_gate_once_before_download(monkeypatch, body, extra, allowed, text
     adapter = setup_adapter(monkeypatch, require_mention=True)
     await adapter._on_room_message(event(gallery(body=body, **extra)))
     adapter._resolve_message_context.assert_awaited_once()
-    assert adapter._client.download_media.await_count == int(allowed)
+    assert adapter._download_for_test.await_count == int(allowed)
     assert adapter.handle_message.await_count == int(allowed)
     if allowed:
         assert adapter.handle_message.await_args.args[0].text == text
@@ -148,7 +152,7 @@ async def test_mixed_order_and_one_dispatch(monkeypatch):
     assert received.media_filenames == ["a.png", "clip.mp4", "report.pdf", "b.jpg", "c.png"]
     assert Path(received.media_urls[1]).parent == get_video_cache_dir()
     assert received.message_type == MessageType.PHOTO
-    assert [str(call.args[0]) for call in adapter._client.download_media.await_args_list] == [i["url"] for i in items]
+    assert [str(call.args[0]) for call in adapter._download_for_test.await_args_list] == [i["url"] for i in items]
 
 
 @pytest.mark.asyncio

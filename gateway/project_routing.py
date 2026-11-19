@@ -10,6 +10,7 @@ from typing import Any, Iterator, Optional
 
 from agent.i18n import t
 from agent.runtime_cwd import reset_session_cwd, set_session_cwd
+from agent.runtime_scope import bind_terminal_policy
 from gateway.session import SessionSource
 from gateway.session_identity import identity_of
 from hermes_cli.projects_db import Project, connect_closing, get_chat_binding, get_project
@@ -19,7 +20,6 @@ from tools.terminal_scope import (
     get_terminal_scope,
     prepare_profile_terminal_scope,
     reset_terminal_scope,
-    set_terminal_scope,
     terminal_env,
 )
 
@@ -103,7 +103,7 @@ def _project_terminal_base() -> dict[str, str]:
 
 
 def require_local_backend() -> None:
-    token = set_terminal_scope(_project_terminal_base())
+    token = bind_terminal_policy(_project_terminal_base(), profile_home=get_hermes_home())
     try:
         backend = terminal_env("TERMINAL_ENV", "")
         if backend not in ("", "local"):
@@ -179,7 +179,7 @@ def project_turn_scope(pin: Optional[ProjectPin]) -> Iterator[None]:
         return
     base = _project_terminal_base()
     overlay = base if isinstance(base, TerminalPolicyRefusal) else {**base, "TERMINAL_CWD": pin.cwd}
-    terminal_token = set_terminal_scope(overlay)
+    terminal_token = bind_terminal_policy(overlay, profile_home=get_hermes_home())
     try:
         if not isinstance(base, TerminalPolicyRefusal):
             require_local_backend()

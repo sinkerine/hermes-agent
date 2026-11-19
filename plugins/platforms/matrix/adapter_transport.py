@@ -8,7 +8,7 @@ import math
 import time
 from email.utils import parsedate_to_datetime
 
-from gateway.platforms.base import SendResult, gateway_trust_env
+from gateway.platforms.base import SendResult, gateway_trust_env, safe_proxy_url_for_log
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +108,7 @@ def create_matrix_session(proxy_url: str | None):
             return aiohttp.ClientSession(connector=ProxyConnector.from_url(proxy_url, rdns=True), **kwargs)
         except ImportError:
             logger.warning(
-                "aiohttp_socks not installed — SOCKS proxy %s ignored. Run: pip install aiohttp-socks", proxy_url)
+                "aiohttp_socks not installed — SOCKS proxy %s ignored. Run: pip install aiohttp-socks",
+                safe_proxy_url_for_log(proxy_url))
             return aiohttp.ClientSession(trust_env=gateway_trust_env(), **kwargs)
     return aiohttp.ClientSession(proxy=proxy_url, **kwargs)

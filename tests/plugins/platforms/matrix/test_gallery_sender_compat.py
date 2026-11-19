@@ -70,7 +70,11 @@ def sender_adapter(monkeypatch, downloads, *, dm=False, require_mention=False):
     adapter = make_adapter(monkeypatch)
     adapter._require_mention = require_mention
     adapter._is_dm_room = AsyncMock(return_value=dm)
-    adapter._client.download_media = AsyncMock(side_effect=lambda url: downloads[str(url)])
+    adapter._download_for_test = AsyncMock(side_effect=lambda url: downloads[str(url)])
+    async def download(_client, url, _limit):
+        return await adapter._download_for_test(url)
+
+    monkeypatch.setattr("plugins.platforms.matrix.adapter.download_mxc_capped", download)
     adapter._get_display_name = AsyncMock(return_value="Alice")
     adapter._resolve_message_context = AsyncMock(wraps=adapter._resolve_message_context)
     return adapter
@@ -86,7 +90,7 @@ def assert_delivery(adapter, content, originals, text):
     assert all("filename" not in media for media in content["itemtypes"])
     assert [Path(path).read_bytes() for path in received.media_urls] == originals
     assert received.message_type == MessageType.PHOTO
-    assert [str(call.args[0]) for call in adapter._client.download_media.await_args_list] == [
+    assert [str(call.args[0]) for call in adapter._download_for_test.await_args_list] == [
         media.get("url") or media["file"]["url"] for media in content["itemtypes"]]
     return received
 
@@ -127,7 +131,7 @@ async def test_uncaptioned_group_requires_mention_before_download(monkeypatch):
     adapter = sender_adapter(monkeypatch, downloads, require_mention=True)
     await adapter._on_room_message(incoming(content))
     adapter._resolve_message_context.assert_awaited_once()
-    adapter._client.download_media.assert_not_awaited()
+    adapter._download_for_test.assert_not_awaited()
     adapter.handle_message.assert_not_awaited()
 
 

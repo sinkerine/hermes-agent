@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -23,14 +23,8 @@ def encrypted_file_keys(encrypted_file: dict) -> Optional[tuple[str, str, str]]:
     return key, digest, iv
 
 
-async def fetch_media_bytes(client: Any, url: str, event_id: str,
-                            encrypted_file: Optional[dict]) -> Optional[bytes]:
-    """Download and optionally decrypt media; transport and crypto errors propagate."""
-    from .adapter import ContentURI
-
-    data = await client.download_media(ContentURI(url))
-    if data is None:
-        return None
+def decrypt_media_bytes(data: bytes, event_id: str, encrypted_file: dict | None) -> bytes | None:
+    """Decrypt an encrypted MSC2530 attachment or return its plain bytes."""
     if encrypted_file is not None:
         from mautrix.crypto.attachments import decrypt_attachment
 

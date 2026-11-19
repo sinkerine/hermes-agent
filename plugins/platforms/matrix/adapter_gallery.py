@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Sequence
 
 from gateway.platforms.event import MessageType, clean_attachment_filename
-from .adapter_media import IMAGE_EXT_BY_MIME, encrypted_file_keys, fetch_media_bytes, media_filename
+from .adapter_media import IMAGE_EXT_BY_MIME, encrypted_file_keys, media_filename
+from .media_download import MatrixMediaTooLarge
 
 if TYPE_CHECKING:
     from .adapter import MatrixAdapter
@@ -143,7 +144,7 @@ async def _fetch_gallery_items(
     urls, types, names, kinds, missing = [], [], [], [], []
     for item in items:
         try:
-            data = await fetch_media_bytes(adapter._client, item.url, event_id, item.encrypted_file)
+            data = await adapter._fetch_media_bytes(item.url, event_id, item.encrypted_file)
             if data is None:
                 missing.append(GallerySkip(item.position, item.filename, "download failed"))
                 continue
@@ -157,6 +158,9 @@ async def _fetch_gallery_items(
                     raise
                 missing.append(GallerySkip(item.position, item.filename, "not a valid image"))
                 continue
+        except MatrixMediaTooLarge:
+            missing.append(GallerySkip(item.position, item.filename, _size_reason(adapter._max_media_bytes)))
+            continue
         except Exception:
             logger.warning("Matrix gallery %s item %d failed", event_id, item.position, exc_info=True)
             missing.append(GallerySkip(item.position, item.filename, "download or decryption failed"))

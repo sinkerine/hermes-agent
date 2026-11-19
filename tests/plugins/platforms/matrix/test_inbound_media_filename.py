@@ -17,7 +17,7 @@ def make_adapter(monkeypatch):
         "homeserver": "https://example.org", "user_id": "@hermes:example.org"}))
     adapter._startup_ts = time.time() - 10
     adapter.handle_message = AsyncMock()
-    adapter._client = SimpleNamespace(download_media=AsyncMock(return_value=b"attachment"))
+    monkeypatch.setattr("plugins.platforms.matrix.adapter.download_mxc_capped", AsyncMock(return_value=b"attachment"))
     adapter._resolve_room_identity = AsyncMock(return_value=SimpleNamespace(
         display_name="Group", room_topic=None, server_name="example.org", chat_type="group"))
     adapter._is_dm_room = AsyncMock(return_value=False)

@@ -11,6 +11,10 @@ import pytest
 
 from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
 from gateway.config import GatewayConfig, Platform
+from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.messages import NewMessage
+from persistence.conversation.sessions import NewSession
+
 from gateway.project_routing import PIN_METADATA_KEY, ProjectPin, UNBOUND_PIN
 from gateway.project_routing_turn import apply_turn_project_pin, project_pin_for_key
 from gateway.run import GatewayRunner
@@ -74,8 +78,8 @@ async def test_first_bound_pin_stamps_own_database_off_loop_and_survives_reload(
     pin = project_pin_for_key(r.runner, r.entry.session_key)
     assert pin.project_id == r.project and pin.cwd == str(r.folder) and pin.profile == "runtime"
     assert r.scopes and get_ident() not in r.scopes
-    assert r.store._db_for_key(r.entry.session_key).get_session(r.entry.session_id)["cwd"] == str(r.folder)
-    assert r.store._routing_db.get_session(r.entry.session_id) is None
+    assert r.store._persistence_for_key(r.entry.session_key).sessions.get(r.entry.session_id).cwd == str(r.folder)
+    assert r.store._routing_persistence.sessions.get(r.entry.session_id) is None
     assert get_hermes_home() == r.launch
     reloaded = SessionStore(r.launch / "sessions", r.runner.config)
     reloaded._profile_home_cache["runtime"] = r.runtime
@@ -95,7 +99,7 @@ async def test_unbound_and_preexisting_history_persist_explicit_unbound(routing,
     history = [{"role": "user", "content": "before binding"}] if old_history else []
     assert await apply_turn_project_pin(r.runner, r.source, r.entry, history) is None
     assert project_pin_for_key(r.runner, r.entry.session_key) == UNBOUND_PIN
-    assert not r.store._db_for_key(r.entry.session_key).get_session(r.entry.session_id)["cwd"]
+    assert not r.store._persistence_for_key(r.entry.session_key).sessions.get(r.entry.session_id).cwd
     assert await apply_turn_project_pin(r.runner, r.source, r.entry, []) is None
     assert project_pin_for_key(r.runner, r.entry.session_key) == UNBOUND_PIN
 
@@ -119,7 +123,7 @@ async def test_rebind_keeps_conversation_pin_and_force_new_resolves_current_bind
     assert project_pin_for_key(r.runner, fresh.session_key) is None
     await apply_turn_project_pin(r.runner, r.source, fresh, [])
     assert project_pin_for_key(r.runner, fresh.session_key).project_id == other
-    assert r.store._db_for_key(fresh.session_key).get_session(fresh.session_id)["cwd"] == str(beta)
+    assert r.store._persistence_for_key(fresh.session_key).sessions.get(fresh.session_id).cwd == str(beta)
 
 
 @pytest.mark.asyncio
@@ -130,7 +134,7 @@ async def test_invalid_binding_refuses_without_persisting_and_can_retry(routing)
     refusal = await apply_turn_project_pin(r.runner, r.source, r.entry, [])
     assert "archived" in refusal and "gateway.project.error" not in refusal
     assert project_pin_for_key(r.runner, r.entry.session_key) is None
-    assert not r.store._db_for_key(r.entry.session_key).get_session(r.entry.session_id)["cwd"]
+    assert not r.store._persistence_for_key(r.entry.session_key).sessions.get(r.entry.session_id).cwd
     with projects_db.connect_closing(db_path=r.runtime / "projects.db") as conn:
         projects_db.restore_project(conn, r.project)
     assert await apply_turn_project_pin(r.runner, r.source, r.entry, []) is None
@@ -264,8 +268,8 @@ async def test_prepare_refusal_restores_environment_and_never_reaches_model(rout
 
 def test_cwd_stamping_failure_is_metadata_only(routing, monkeypatch, caplog):
     r = routing
-    db = r.store._db_for_key(r.entry.session_key)
-    monkeypatch.setattr(db, "update_session_cwd", MagicMock(side_effect=RuntimeError("metadata write")))
+    db = r.store._persistence_for_key(r.entry.session_key)
+    monkeypatch.setattr(db.sessions, "update_cwd", MagicMock(side_effect=RuntimeError("metadata write")))
     r.store.update_session_row_cwd(r.entry.session_key, r.entry.session_id, str(r.folder))
     assert "Could not stamp session cwd" in caplog.text
 
@@ -293,7 +297,7 @@ async def test_background_uses_pin_in_worker_or_refuses_before_agent(routing, mo
     runner._provider_routing = {}
     runner._resolve_session_reasoning_config = lambda **kw: None
     runner._resolve_session_service_tier = lambda **kw: None
-    runner._resolve_turn_agent_config = lambda *args: {"model": "m", "runtime": {}}
+    runner._resolve_turn_agent_config = lambda *args, **kwargs: {"model": "m", "runtime": {}}
     runner._refresh_fallback_model = lambda: None
     runner._session_db = None
     runner._run_in_executor_with_context = asyncio.to_thread
@@ -348,11 +352,11 @@ async def test_compression_child_recovered_after_crash_keeps_project_pin(routing
     r = routing
     await apply_turn_project_pin(r.runner, r.source, r.entry, [])
     original = project_pin_for_key(r.runner, r.entry.session_key)
-    db = r.store._db_for_key(r.entry.session_key)
-    assert db.try_acquire_compression_lock(r.entry.session_id, "compressor")
-    db.publish_compression_child(
-        parent_session_id=r.entry.session_id, child_session_id="compressed-child", source="matrix",
-        messages=[{"role": "user", "content": "summary"}], compression_lock_holder="compressor",
+    db = r.store._persistence_for_key(r.entry.session_key)
+    assert db.coordination.try_acquire_compression_lock(session_id=r.entry.session_id, holder="compressor", ttl_seconds=300)
+    db.lineage.publish_compression_child(
+        r.entry.session_id, CompressionChild("compressed-child", "matrix"),
+        [NewMessage("user", "summary")], compression_lock_holder="compressor",
     )
     restarted = SessionStore(r.launch / "sessions", r.runner.config)
     restarted._profile_home_cache["runtime"] = r.runtime
@@ -363,7 +367,7 @@ async def test_compression_child_recovered_after_crash_keeps_project_pin(routing
         assert child.session_id == "compressed-child"
         assert await apply_turn_project_pin(restored_runner, r.source, child, []) is None
         assert project_pin_for_key(restored_runner, child.session_key) == original
-        assert db.get_session(child.session_id)["cwd"] == str(r.folder)
+        assert db.sessions.get(child.session_id).cwd == str(r.folder)
     finally:
         restarted.close_all_db_handles()
 
@@ -394,8 +398,8 @@ async def test_nonboundary_switch_preserves_only_project_pin_and_boundary_clears
     await apply_turn_project_pin(r.runner, r.source, r.entry, [])
     original = project_pin_for_key(r.runner, r.entry.session_key)
     r.store.set_session_metadata(r.entry.session_key, "unrelated", "old conversation")
-    db = r.store._db_for_key(r.entry.session_key)
-    db.create_session("switch-child", "matrix", parent_session_id=r.entry.session_id)
+    db = r.store._persistence_for_key(r.entry.session_key)
+    db.sessions.create(NewSession("switch-child", "matrix", parent_session_id=r.entry.session_id))
     child = r.store.switch_session(r.entry.session_key, "switch-child")
     assert project_pin_for_key(r.runner, child.session_key) == original
     assert child.metadata[PIN_METADATA_KEY] is not r.entry.metadata[PIN_METADATA_KEY]
@@ -406,7 +410,7 @@ async def test_nonboundary_switch_preserves_only_project_pin_and_boundary_clears
         assert project_pin_for_key(SimpleNamespace(session_store=restarted), child.session_key) == original
     finally:
         restarted.close_all_db_handles()
-    db.create_session("explicit-resume", "matrix")
+    db.sessions.create(NewSession("explicit-resume", "matrix"))
     boundary = r.store.switch_session(child.session_key, "explicit-resume", preserve_prompt_pin=False)
     assert boundary.metadata == {}
     assert project_pin_for_key(r.runner, boundary.session_key) is None
@@ -467,7 +471,7 @@ async def test_resolver_cannot_publish_into_reset_successor(routing, monkeypatch
                 await task
         assert await asyncio.to_thread(finished.wait, 10)
         assert successor.metadata == {}
-        assert not r.store._db_for_key(successor.session_key).get_session(successor.session_id)["cwd"]
+        assert not r.store._persistence_for_key(successor.session_key).sessions.get(successor.session_id).cwd
         monkeypatch.setattr(project_routing_turn, "resolve_turn_pin", original)
         await apply_turn_project_pin(r.runner, r.source, successor, [])
         assert project_pin_for_key(r.runner, successor.session_key).project_id == current_project
@@ -528,19 +532,19 @@ async def test_prepare_stamps_child_created_by_hygiene_after_project_validation(
     runner._rebind_turn_lease = MagicMock()
     runner._sync_telegram_topic_binding = MagicMock()
     monkeypatch.setattr("gateway.run_turn_prepare.build_session_context", lambda *args: None)
-    db = r.store._db_for_key(r.entry.session_key)
+    db = r.store._persistence_for_key(r.entry.session_key)
     history = [{"role": "user", "content": "long history " * 100}]
     r.store.append_to_transcript(r.entry.session_id, history[0])
     original_sid = r.entry.session_id
 
     async def compress(event, source, entry, session_key, loaded_history, quick_key, generation):
         assert project_pin_for_key(runner, session_key).project_id == r.project
-        assert db.get_session(original_sid)["cwd"] == str(r.folder)
-        assert db.try_acquire_compression_lock(original_sid, "compressor")
+        assert db.sessions.get(original_sid).cwd == str(r.folder)
+        assert db.coordination.try_acquire_compression_lock(session_id=original_sid, holder="compressor", ttl_seconds=300)
         compressed = [{"role": "assistant", "content": "summary"}]
-        db.publish_compression_child(
-            parent_session_id=original_sid, child_session_id="hygiene-child", source="matrix",
-            messages=compressed, compression_lock_holder="compressor",
+        db.lineage.publish_compression_child(
+            original_sid, CompressionChild("hygiene-child", "matrix"),
+            [NewMessage("assistant", "summary")], compression_lock_holder="compressor",
         )
         attempt = SimpleNamespace(agent=SimpleNamespace(session_id="hygiene-child"), history=loaded_history)
         await runner._hmwa_hygiene_adopt_transcript(
@@ -559,7 +563,7 @@ async def test_prepare_stamps_child_created_by_hygiene_after_project_validation(
     assert prepared is None
     assert r.entry.session_id == "hygiene-child"
     assert project_pin_for_key(runner, r.entry.session_key).project_id == r.project
-    assert db.get_session("hygiene-child")["cwd"] == str(r.folder)
+    assert db.sessions.get("hygiene-child").cwd == str(r.folder)
 
 
 @pytest.mark.asyncio
@@ -590,8 +594,8 @@ async def test_project_boundary_drops_route_terminal_cwd_but_continuation_keeps_
         with r.runner._profile_scope_for_source(r.source):
             assert cwd() == str(r.folder)
             record_session_cwd(key, str(r.folder / "after-cd"))
-        db = r.store._db_for_key(key)
-        db.create_session("terminal-compression-child", "matrix", parent_session_id=successor.session_id)
+        db = r.store._persistence_for_key(key)
+        db.sessions.create(NewSession("terminal-compression-child", "matrix", parent_session_id=successor.session_id))
         child = r.store.switch_session(key, "terminal-compression-child")
         await apply_turn_project_pin(r.runner, r.source, child, [])
         with r.runner._profile_scope_for_source(r.source):

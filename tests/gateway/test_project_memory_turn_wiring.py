@@ -103,7 +103,7 @@ async def test_background_agent_receives_same_project_target(routing, monkeypatc
     runner._provider_routing = {}
     runner._resolve_session_reasoning_config = lambda **kw: None
     runner._resolve_session_service_tier = lambda **kw: None
-    runner._resolve_turn_agent_config = lambda *args: {"model": "m", "runtime": {}}
+    runner._resolve_turn_agent_config = lambda *args, **kwargs: {"model": "m", "runtime": {}}
     runner._refresh_fallback_model = lambda: None
     runner._session_db = None
     runner._run_in_executor_with_context = asyncio.to_thread
