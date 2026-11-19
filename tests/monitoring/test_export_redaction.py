@@ -41,10 +41,10 @@ def test_structure_preserved():
     assert "auth_failed" in out
 
 
-def test_secret_redactor_failure_preserves_export_text():
+def test_secret_redactor_failure_withholds_export_text():
     with mock.patch("agent.redact.redact_sensitive_text", side_effect=RuntimeError):
         out = R.redact_for_export("secret sauce sk-live-key")
-    assert out == "secret sauce sk-live-key"
+    assert out == "[redaction-unavailable]"
 
 
 

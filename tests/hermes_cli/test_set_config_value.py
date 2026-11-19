@@ -478,7 +478,8 @@ class TestSecretRedactionInDisplay:
         assert out["env"]["USE_TOKEN"] is True
         assert out["env"]["PORT"] == 5432
 
-    def test_set_and_get_mask_all_digit_secret(self, _isolated_hermes_home, capsys):
+    def test_set_and_get_mask_all_digit_secret(self, _isolated_hermes_home, capsys, monkeypatch):
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
         secret = "48213977261"
         set_config_value("mcp_servers.db.env.DB_PASSWORD", secret)
         set_output = capsys.readouterr().out

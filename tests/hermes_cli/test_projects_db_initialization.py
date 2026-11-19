@@ -5,8 +5,8 @@ import threading
 
 import pytest
 
+import sqlite_support
 from hermes_cli import projects_db
-import hermes_state_wal
 
 
 @pytest.mark.requires_wal
@@ -25,8 +25,8 @@ def test_concurrent_project_openers_share_initialization(tmp_path, monkeypatch, 
     second_finished = threading.Event()
     probe_lock = threading.Lock()
     first = True
-    real_probe = hermes_state_wal._on_disk_journal_mode
-    monkeypatch.setattr(hermes_state_wal, "resolve_journal_mode", lambda: "wal")
+    real_probe = sqlite_support._on_disk_journal_mode
+    monkeypatch.setattr(sqlite_support, "resolve_journal_mode", lambda: "wal")
 
     def pause_first_reader(conn):
         nonlocal first
@@ -47,7 +47,7 @@ def test_concurrent_project_openers_share_initialization(tmp_path, monkeypatch, 
                 first_released.set()
         return mode
 
-    monkeypatch.setattr(hermes_state_wal, "_on_disk_journal_mode", pause_first_reader)
+    monkeypatch.setattr(sqlite_support, "_on_disk_journal_mode", pause_first_reader)
 
     def lookup(*, second=False):
         try:

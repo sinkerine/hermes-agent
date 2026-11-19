@@ -74,7 +74,6 @@ async def test_retirement_keeps_ownership_until_hosted_preparation_finishes(
         assert await unserve_profile_runtime(runner, home)
     service = authority.hosted_room_service
     assert not service.runtime.status()['running']
-    authority.db.close()
     moved = home.with_name('renamed')
     home.rename(moved)
     await session_hosted_service._ensure_hosted_service(runner, authority)
@@ -107,7 +106,6 @@ async def test_boot_recovery_does_not_restore_an_authority_retired_during_hosted
     try:
         await asyncio.wait_for(entered.wait(), 10)
         assert await run_runtime.unserve_profile_runtime(runner, home)
-        authority.db.close()
         home.rename(home.with_name('renamed'))
     finally:
         resume.set()
@@ -143,7 +141,6 @@ async def test_retirement_joins_the_after_ready_room_import(runtime, monkeypatch
         release.set()
         assert await asyncio.to_thread(finished.wait, 10)
         assert await run_runtime.unserve_profile_runtime(runner, home)
-    authority.db.close()
     home.rename(home.with_name('renamed'))
     assert not home.exists()
 
@@ -179,6 +176,5 @@ async def test_retirement_joins_recovery_after_its_observer_disconnects(runtime,
         release.set()
         assert await run_runtime.unserve_profile_runtime(runner, home)
     assert finished.is_set()
-    authority.db.close()
     home.rename(home.with_name('renamed'))
     assert not home.exists()

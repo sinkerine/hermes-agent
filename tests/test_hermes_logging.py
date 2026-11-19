@@ -1216,11 +1216,12 @@ async def test_aiohttp_access_line_never_writes_a_query_credential_to_disk(herme
     assert secret not in log
 
 
-def test_strict_url_pass_covers_absolute_urls_on_every_log_line():
+def test_strict_url_pass_covers_absolute_urls_on_every_log_line(monkeypatch):
     """A log file is a persistence sink (#133713): an absolute URL's credential params are masked on
     every logger, not only aiohttp's access line (whose relative request target keeps its own pass)."""
     from agent.redact import RedactingFormatter
 
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
     fmt = RedactingFormatter("%(message)s")
     line = "open https://example.com/magic?token=abcdef123456 to continue"
     for name in ("aiohttp.access", "gateway.run"):

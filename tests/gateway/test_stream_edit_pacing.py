@@ -35,11 +35,12 @@ def paced_stream(monkeypatch):
 async def test_large_buffer_cannot_bypass_configured_edit_interval(paced_stream, interval, threshold):
     clock, adapter, make = paced_stream
     consumer = make(interval, threshold)
-    consumer._append_accumulated("a" * threshold)
+    seed = "A completed preview. " * 4
+    consumer._append_accumulated(seed)
     assert consumer._should_edit(_Tick())
     await consumer._push_update(_Tick())
 
-    consumer._append_accumulated("b" * threshold * 3)
+    consumer._append_accumulated("More buffered prose. " * threshold)
     clock.now += interval / 2
     assert not consumer._should_edit(_Tick())
     clock.now += interval / 2 + 0.01
