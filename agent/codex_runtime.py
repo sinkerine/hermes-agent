@@ -19,6 +19,7 @@ from agent.display import redact_tool_args_for_display
 from agent.reasoning_summaries import redact_reasoning_fields
 from agent.redact import redact_sensitive_text
 from agent.redact_phone_policy import redact_assistant_reply
+from agent.responses_citations import StreamingCitationFilter, render_responses_citations
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
@@ -952,9 +953,21 @@ class _CodexResponseAssembler:
         # Phase per announced message item id: a delta that names its item keeps that item's phase even after a
         # later item (a function call) was announced, so commentary is never fused into the answer text.
         self.message_phases: dict[str, str | None] = {}
+        self._stream_citation_filter = StreamingCitationFilter()
+        self.stream_annotations_by_item: dict[tuple[str, int], list[Any]] = {}
+        self.stream_annotations_by_output: dict[tuple[Any, int], list[Any]] = {}
+        self.all_stream_annotations: list[Any] = []
 
     def _safe(self, cb: Callable | None, label: str, *args: Any) -> None:
         _call_guarded(cb, f"Codex stream {label} raised", args=args)
+
+    def _emit_stream_delta(self, text: str) -> None:
+        if not text or self.has_tool_calls:
+            return
+        if not self.first_delta_fired:
+            self.first_delta_fired = True
+            self._safe(self.on_first_delta, "on_first_delta")
+        self._safe(self.on_text_delta, "on_text_delta", text)
 
     def _on_item_added(self, event: Any, event_type: str) -> None:
         item = _event_field(event, "item")
@@ -999,10 +1012,57 @@ class _CodexResponseAssembler:
             self.text_deltas.append(delta_text)
             if self.has_tool_calls:
                 return
-            if not self.first_delta_fired:
-                self.first_delta_fired = True
-                self._safe(self.on_first_delta, "on_first_delta")
-            self._safe(self.on_text_delta, "on_text_delta", delta_text)
+            visible_delta = self._stream_citation_filter.feed(delta_text)
+            self._emit_stream_delta(visible_delta)
+
+    def _on_annotation_added(self, event: Any, event_type: str) -> None:
+        annotation = _event_field(event, "annotation")
+        if annotation is None:
+            return
+        item_id = str(_event_field(event, "item_id", "") or "")
+        output_index = _event_field(event, "output_index", None)
+        content_index = _event_field(event, "content_index", 0)
+        if not isinstance(content_index, int) or isinstance(content_index, bool):
+            content_index = 0
+        self.all_stream_annotations.append(annotation)
+        if item_id:
+            self.stream_annotations_by_item.setdefault((item_id, content_index), []).append(annotation)
+        if output_index is not None:
+            self.stream_annotations_by_output.setdefault((output_index, content_index), []).append(annotation)
+
+    def _enrich_message_annotations(self, done_item: Any, done_id: str, output_index: Any) -> Any:
+        if _event_field(done_item, "type", "") != "message":
+            return done_item
+        raw_content = _event_field(done_item, "content", None)
+        if not isinstance(raw_content, list) or not raw_content:
+            return done_item
+        changed = False
+        enriched_parts: list[Any] = []
+        for idx, part in enumerate(raw_content):
+            if _event_field(part, "type", "") == "output_text" and not _event_field(part, "annotations", None):
+                annots = (
+                    (self.stream_annotations_by_item.get((done_id, idx)) if done_id else None)
+                    or (self.stream_annotations_by_output.get((output_index, idx)) if output_index is not None else None)
+                )
+                if annots:
+                    changed = True
+                    enriched_parts.append(SimpleNamespace(
+                        type="output_text",
+                        text=_event_field(part, "text", ""),
+                        annotations=list(annots),
+                    ))
+                    continue
+            enriched_parts.append(part)
+        if not changed:
+            return done_item
+        return SimpleNamespace(
+            type="message",
+            id=_event_field(done_item, "id", None),
+            role=_event_field(done_item, "role", "assistant"),
+            status=_event_field(done_item, "status", "completed"),
+            phase=_event_field(done_item, "phase", None),
+            content=enriched_parts,
+        )
 
     def _on_refusal_delta(self, event: Any, event_type: str) -> None:
         # ``response.refusal.delta``: the model declined and streams its explanation on the refusal
@@ -1053,10 +1113,11 @@ class _CodexResponseAssembler:
         done_item = _event_field(event, "item")
         if done_item is None:
             return
+        done_id = str(_event_field(done_item, "id", ""))
+        done_item = self._enrich_message_annotations(done_item, done_id, _event_field(event, "output_index"))
         self.output_items.append(done_item)
         # Reuse the announced position when known (fresh tail sequence for unannounced items); the .done
         # event's own output_index wins over the announced one.
-        done_id = str(_event_field(done_item, "id", ""))
         announced_sequence, announced_index = self.announced_output_order.get(done_id, (None, None))
         pending_keys = []
         if "function_call" in str(_event_field(done_item, "type", "")):
@@ -1091,13 +1152,17 @@ class _CodexResponseAssembler:
         # The done payload is authoritative for every pending alias of this call.
         for pending_key in pending_keys:
             self.pending_function_calls.pop(pending_key, None)
+        if _event_field(done_item, "type", "") == "message" and _message_phase(done_item) not in ("commentary", "analysis"):
+            self._emit_stream_delta(self._stream_citation_filter.flush())
         if _message_phase(done_item) == "commentary" and self.on_commentary_message is not None:
             commentary_text = "".join(self.commentary_text_deltas).strip() or _output_text_of(done_item)
+            commentary_text = render_responses_citations(commentary_text).strip()
             if commentary_text:
                 self._safe(self.on_commentary_message, "on_commentary_message", commentary_text)
             self.commentary_text_deltas = []
 
     def _on_terminal(self, event: Any, event_type: str) -> bool:
+        self._emit_stream_delta(self._stream_citation_filter.flush())
         self.saw_terminal = True
         resp_obj = _event_field(event, "response")
         if resp_obj is not None:
@@ -1119,6 +1184,7 @@ class _CodexResponseAssembler:
     _EXACT_HANDLERS = {
         "error": lambda self, event, event_type: _raise_stream_error(event),
         "response.output_item.added": _on_item_added, "response.output_item.done": _on_item_done,
+        "response.output_text.annotation.added": _on_annotation_added,
         "response.completed": _on_terminal, "response.incomplete": _on_terminal, "response.failed": _on_terminal,
         "response.refusal.delta": _on_refusal_delta,
     }
@@ -1168,7 +1234,11 @@ class _CodexResponseAssembler:
                 or (self.saw_terminal and self.saw_answer_item_added and not any(
                     _event_field(item, "type", "") == "message"
                     and _message_phase(item) not in ("commentary", "analysis") for item in output))):
-            content = [SimpleNamespace(type="output_text", text="".join(self.text_deltas))]
+            content = [SimpleNamespace(
+                type="output_text",
+                text="".join(self.text_deltas),
+                annotations=list(self.all_stream_annotations),
+            )]
             message = SimpleNamespace(type="message", role="assistant", status="completed", content=content)
             first_call = next((i for i, item in enumerate(output)
                                if "function_call" in str(_event_field(item, "type", ""))), len(output))

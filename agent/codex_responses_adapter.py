@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Ty
 
 from agent.message_sanitization import coerce_tool_name, deterministic_call_id
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
+from agent.responses_citations import render_responses_citations
 from hermes_cli.route_identity import normalize_route_base_url
 
 logger = logging.getLogger(__name__)
@@ -1123,16 +1124,24 @@ def _text_chunks(parts: Any, types: Optional[set] = None) -> list[str]:
     return [text for text in (getattr(part, "text", None) for part in selected) if _nonempty_str(text)]
 
 
-def _extract_responses_message_text(item: Any) -> str:
+def _extract_responses_message_text(item: Any, *, render_citations: bool = True) -> str:
     """Assistant text from a Responses message output item. A ``refusal`` part carries the
     model's explanation in ``refusal`` instead of ``text``; it is message text too, otherwise a
     refusal-only turn reads as an empty response (sibling of chat_completions ``message.refusal``)."""
     chunks = []
     for part in _as_list(_field(item, "content")):
         ptype = _field(part, "type")
-        text = _field(part, "refusal") if ptype == "refusal" else (_field(part, "text") if ptype in _OUTPUT_TEXT_TYPES else None)
-        if _nonempty_str(text):
-            chunks.append(text)
+        if ptype == "refusal":
+            text = _field(part, "refusal")
+            if _nonempty_str(text):
+                chunks.append(text)
+        elif ptype in _OUTPUT_TEXT_TYPES:
+            text = _field(part, "text")
+            if _nonempty_str(text):
+                chunks.append(
+                    render_responses_citations(text, _field(part, "annotations"))
+                    if render_citations else text
+                )
     return "".join(chunks).strip()
 
 
@@ -1242,15 +1251,18 @@ class _OutputScan:
         is_commentary_phase = normalized_phase in {"commentary", "analysis"}
         self.saw_commentary_phase = self.saw_commentary_phase or is_commentary_phase
         self.saw_final_answer_phase = self.saw_final_answer_phase or normalized_phase in {"final_answer", "final"}
-        message_text = _extract_responses_message_text(item)
-        if not message_text:
+        raw_message_text = _extract_responses_message_text(item, render_citations=False)
+        message_text = _extract_responses_message_text(item, render_citations=True)
+        if not message_text and not raw_message_text:
             return
         # commentary/analysis text is mid-turn narration, never the final answer: route it
-        # to the reasoning channel; the exact item is still preserved for replay/cache.
-        (self.reasoning_parts if is_commentary_phase else self.content_parts).append(message_text)
+        # to the reasoning channel; the exact raw item is still preserved for replay/cache.
+        if message_text:
+            (self.reasoning_parts if is_commentary_phase else self.content_parts).append(message_text)
         item_id = getattr(item, "id", None)
         self.message_items_raw.append(_message_item(
-            [{"type": "output_text", "text": message_text}], status=_normalize_responses_message_status(item_status),
+            [{"type": "output_text", "text": raw_message_text or message_text}],
+            status=_normalize_responses_message_status(item_status),
             item_id=item_id if isinstance(item_id, str) else None, phase=normalized_phase,
         ))
 
@@ -1300,7 +1312,7 @@ def _normalize_codex_response(
     final_text = "\n".join(scan.content_parts).strip()
     if not final_text and (scan.saw_final_answer_phase or not scan.saw_commentary_phase):
         out_text = getattr(response, "output_text", "")
-        final_text = out_text.strip() if isinstance(out_text, str) else final_text
+        final_text = render_responses_citations(out_text).strip() if isinstance(out_text, str) else final_text
     # Tool-call leak recovery: gpt-5.x sometimes emits the intended ``function_call`` as plain Harmony text
     # (``to=functions.foo {json}``) or Codex-CLI shell JSON (``{"cmd": ...}``). Treat as incomplete so the
     # continuation re-elicits a real call; clear the garbage.
