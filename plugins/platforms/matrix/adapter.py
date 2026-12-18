@@ -643,8 +643,6 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         self._encryption: bool = self._e2ee_mode != "off"
         self._device_id: str = config.extra.get("device_id", "") or _get_scoped_secret("MATRIX_DEVICE_ID", "").strip()
         self._device_id_unverified: bool = False
-        self._interactive_ui_store = None
-        self._interactive_ui_controller = None
         self._client: Any = None  # mautrix.client.Client
         self._crypto_db: Any = None  # mautrix.util.async_db.Database
         self._store_dir: Optional[Path] = None  # pinned per profile in connect()
@@ -1140,11 +1138,6 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         client.add_event_handler(EventType.ROOM_MESSAGE, self._on_room_message, wait_sync=True)
         client.add_event_handler(EventType.REACTION, self._on_reaction, wait_sync=True)
         client.add_event_handler(IntEvt.INVITE, self._on_invite, wait_sync=True)
-        from .interactive_ui.producer import InteractiveUiController
-        from .interactive_ui.store import InteractiveUiStore
-        self._interactive_ui_store = InteractiveUiStore(self._store_dir / "interactive_ui.sqlite3")
-        self._interactive_ui_store.prune()
-        self._interactive_ui_controller = InteractiveUiController(self, self._interactive_ui_store)
         self._startup_ts = time.time()
         self._reset_clock_skew_detector()  # a reconnect after an NTP fix starts clean
         self._closing = False
@@ -1180,12 +1173,6 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
                 await asyncio.gather(*pending, return_exceptions=True)
         self._invite_join_tasks.clear()
         self._reaction_redaction_tasks.clear()
-        controller = self._interactive_ui_controller
-        if controller is not None:
-            async with controller.lock:
-                self._interactive_ui_controller = None
-                controller.store.close()
-                self._interactive_ui_store = None
         if getattr(self, "_crypto_db", None):
             try:
                 await self._crypto_db.stop()
@@ -1840,8 +1827,7 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         capture_content = getattr(event, "content", None)
         capture_content = capture_content if isinstance(capture_content, dict) else (
             capture_content.serialize() if hasattr(capture_content, "serialize") else {})
-        from .interactive_ui import INTERACTIVE_UI_ACTION_KEY
-        if INTERACTIVE_UI_ACTION_KEY not in capture_content and capture_content.get("msgtype") in ("m.text", "m.notice") and await self._try_secret_capture(
+        if capture_content.get("msgtype") in ("m.text", "m.notice") and await self._try_secret_capture(
                 room_id, sender, str(getattr(event, "event_id", "")), capture_content,
                 capture_content.get("m.relates_to", {})):
             return
@@ -1881,12 +1867,6 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         # m.notice is the conventional bot-response msgtype; ignoring it prevents bot-to-bot loops.
         if msgtype == "m.notice" and not self._process_notices:
             return
-        if INTERACTIVE_UI_ACTION_KEY in source_content:
-            if msgtype == "m.text":
-                from .interactive_ui.inbound import handle_action_event
-                await handle_action_event(self, room_id=room_id, sender=sender, event_id=event_id,
-                                          event_ts=event_ts, content=source_content, relates_to=relates_to)
-            return
         if msgtype in ("m.image", "m.audio", "m.video", "m.file"):
             await self._handle_media_message(room_id, sender, event_id, event_ts, source_content, relates_to, msgtype)
         elif msgtype in adapter_gallery.GALLERY_MSGTYPES:
@@ -1898,12 +1878,11 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
     async def _resolve_message_context(
         self, room_id: str, sender: str, event_id: str, body: str, source_content: dict,
         relates_to: dict, mention_claimed: bool = False,
-        voice_gate: Optional[VoiceGate] = None, *, defer_effects: bool = False) -> Optional[tuple]:
+        voice_gate: Optional[VoiceGate] = None) -> Optional[tuple]:
         """Shared mention/thread/DM gating. Returns (body, is_dm, chat_type, thread_id,
         display_name, source) or None when the message should be dropped. ``mention_claimed``
         marks a parked voice claimed by the sender's follow-up bare @mention; ``voice_gate`` is
-        the in-flight mark of a parkable voice, released once the park decision is made.
-        ``defer_effects`` leaves thread participation/read receipts to an authorized action caller."""
+        the in-flight mark of a parkable voice, released once the park decision is made."""
         identity = await self._resolve_room_identity(room_id)
         is_dm = await self._is_dm_room(room_id)
         chat_type = "dm" if is_dm else "group"
@@ -1965,14 +1944,10 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
             user_name=display_name, thread_id=thread_id, chat_topic=identity.room_topic,
             guild_id=identity.server_name, parent_chat_id=room_id if thread_id else None, message_id=event_id,
             is_bot=is_bot)
-        if not defer_effects:
-            await self._apply_message_context(room_id, event_id, thread_id)
-        return body, is_dm, chat_type, thread_id, display_name, source
-
-    async def _apply_message_context(self, room_id: str, event_id: str, thread_id: Optional[str]) -> None:
         if thread_id:
             await self._threads.mark_async(thread_id)
         self._background_read_receipt(room_id, event_id)
+        return body, is_dm, chat_type, thread_id, display_name, source
 
     async def _extract_reply_context(
         self, room_id: str, body: str, relates_to: dict
@@ -2990,7 +2965,6 @@ def register(ctx) -> None:
     from .send_targets import SEND_ENTRY_KWARGS
     from .dashboard_card import DASHBOARD_CARD
     from .setup import interactive_setup
-    from .interactive_ui.tool import register_present_ui
     from . import gateway_env  # env -> GatewayConfig bridge (gateway.config_env)
     ctx.register_platform(
         **SEND_ENTRY_KWARGS,  # send_message target syntax + routing
@@ -3006,4 +2980,3 @@ def register(ctx) -> None:
         env_overrides=gateway_env.ENV_OVERRIDES,
         env_enable_credentials=gateway_env.ENV_ENABLE_CREDENTIALS, **gateway_env.AUTHZ,
     )
-    register_present_ui(ctx)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from hermes_cli.plugins_capability_ctx import PluginCapabilityCtxMixin
 from hermes_cli.plugins_dispatch import DEFAULT_SYSTEM_PROMPT_SECTION_MAX_CHARS
@@ -24,7 +24,6 @@ from hermes_cli.plugins_registrars import register_scoped_provider, scoped_provi
 from hermes_cli.plugins_state import PluginState
 
 if TYPE_CHECKING:
-    from hermes_cli.plugin_messages import ConversationTarget
     from hermes_cli.plugins import PluginManager
 
 _UNSET = object()
@@ -413,10 +412,6 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         """The calling session's client (``cli``/``tui``/``desktop``/``acp``) or messaging platform."""
         from hermes_cli.plugin_session import context_surface
         return context_surface(self._manager)
-
-    def deliver_to_conversation(self, fn: Callable[[ConversationTarget], Awaitable[dict]], *, timeout_s: float = 90.0) -> dict:
-        from hermes_cli.plugin_messages import deliver
-        return deliver(self, fn, timeout_s=timeout_s)
 
     def post_message(self, text: str) -> Any:
         """Post *text* into the session bound to this call; the handle's ``edit(text)`` updates it in

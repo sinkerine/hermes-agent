@@ -59,20 +59,3 @@ def interactive_setup() -> None:
             save_env_value("MATRIX_HOME_ROOM", home_room)
         elif remove_env_value("MATRIX_HOME_ROOM"):
             print_info("Home room cleared.")
-
-        from hermes_cli.config import load_config
-        from hermes_cli.tools_config import _get_platform_tools, _save_platform_tools
-        config = load_config()
-        enabled = _get_platform_tools(config, "matrix")
-        want_ui = prompt_yes_no(
-            "Enable interactive UI replies (Element Web labs flag feature_interactive_ui)?", False)
-        if want_ui:
-            enabled.add("interactive_ui")
-        else:
-            enabled.discard("interactive_ui")
-            # Setup may run before plugin tools are registered; do not preserve this as an unknown entry.
-            selections = config.get("platform_toolsets") or {}
-            if isinstance(selections.get("matrix"), list):
-                selections["matrix"] = [name for name in selections["matrix"] if name != "interactive_ui"]
-        _save_platform_tools(config, "matrix", enabled)
-        print_info("Interactive UI selection saved. Applies to the next session or /new.")
