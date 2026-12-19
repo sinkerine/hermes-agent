@@ -7,12 +7,19 @@ in the conversation history. History can contain the same or similar text
 multiple times, and without an explicit pointer the agent has to guess
 which prior message the user is referencing.
 """
+import asyncio
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.platforms.base import BasePlatformAdapter, merge_pending_message_event
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
+from plugins.platforms.telegram.adapter import TelegramAdapter
 
 
 def _make_runner() -> GatewayRunner:
@@ -186,3 +193,142 @@ def test_compaction_keeps_the_request_not_a_long_quoted_cron_report():
     assert _authored_request_text(row) == request
     snapshot = ContextCompressor._latest_user_task_snapshot([{"role": "user", "content": row}])
     assert request in (snapshot or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["batch", "pending_text", "pending_media"])
+@pytest.mark.parametrize("quoted", [True, False])
+async def test_merged_reply_keeps_each_pointer_beside_its_own_text(path, quoted):
+    source = _source()
+    opener = MessageEvent(text="first reply", source=source)
+    incoming = MessageEvent(text="second reply", source=source)
+    if quoted:
+        opener.reply_to_text, opener.reply_to_message_id = "first quote", "1"
+        incoming.reply_to_text, incoming.reply_to_message_id = "second quote", "2"
+
+    if path == "batch":
+        adapter = object.__new__(TelegramAdapter)
+        adapter._drop_unresolved = lambda event: False
+        adapter._text_batch_key = lambda event: "chat"
+        adapter._pending_text_batches = {}
+        adapter._pending_text_batch_tasks = {}
+        adapter._flush_text_batch = AsyncMock()
+        adapter.handle_message = AsyncMock()
+        BasePlatformAdapter._enqueue_text_event(adapter, opener)
+        first_task = adapter._pending_text_batch_tasks["chat"]
+        BasePlatformAdapter._enqueue_text_event(adapter, incoming)
+        await asyncio.gather(first_task, *adapter._pending_text_batch_tasks.values(), return_exceptions=True)
+        await adapter._flush_text_batch_now("chat")
+        merged = adapter.handle_message.call_args.args[0]
+    else:
+        if path == "pending_media":
+            incoming.media_urls = ["/tmp/reply.jpg"]
+        pending = {"chat": opener}
+        merge_pending_message_event(pending, "chat", incoming, merge_text=True)
+        merged = pending["chat"]
+
+    separator = "\n\n" if path == "pending_media" else "\n"
+    first = '[Replying to: "first quote"]\n\nfirst reply' if quoted else "first reply"
+    second = '[Replying to: "second quote"]\n\nsecond reply' if quoted else "second reply"
+    assert GatewayRunner._prepend_inbound_reply_context(merged, source, merged.text) == first + separator + second
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["batch", "pending_media"])
+async def test_merged_reply_rebases_only_exact_quote_attachment_descriptors(path):
+    source = _source()
+    descriptor = "[image 'reply.jpg': attachment 1 of this message]"
+    near_match = "[image 'reply.jpg': attachment 1 of another message]"
+    opener = MessageEvent(text="first reply", source=source, media_urls=["one", "two"])
+    incoming = MessageEvent(text=descriptor, source=source, media_urls=["three"],
+                            reply_to_message_id="2", reply_to_text=f"Alice: {descriptor}\n{near_match}")
+    if path == "batch":
+        adapter = object.__new__(TelegramAdapter)
+        adapter._drop_unresolved = lambda event: False
+        adapter._text_batch_key = lambda event: "chat"
+        adapter._pending_text_batches = {"chat": opener}
+        adapter._pending_text_batch_tasks = {}
+        adapter._flush_text_batch = AsyncMock()
+        BasePlatformAdapter._enqueue_text_event(adapter, incoming)
+        await adapter._pending_text_batch_tasks["chat"]
+    else:
+        merge_pending_message_event({"chat": opener}, "chat", incoming)
+
+    separator = "\n" if path == "batch" else "\n\n"
+    shifted = "[image 'reply.jpg': attachment 3 of this message]"
+    assert opener.text == f'first reply{separator}[Replying to: "Alice: {shifted}\n{near_match}"]\n\n{descriptor}'
+    assert opener.media_urls == ["one", "two", "three"]
+    assert incoming.reply_to_text == f"Alice: {descriptor}\n{near_match}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["automatic", "redirect", "priority", "priority_queue", "command", "command_queue"])
+async def test_busy_reply_renders_one_pointer_without_mutating_event(path):
+    runner = _make_runner()
+    source = _source()
+    text = "/steer second reply" if path.startswith("command") else "second reply"
+    event = MessageEvent(text=text, source=source, reply_to_message_id="2", reply_to_text="second quote")
+    agent = SimpleNamespace(redirect=Mock(return_value=True), steer=Mock(return_value=path != "priority_queue"),
+                            _supports_active_turn_redirect=True)
+    runner._profile_scope_for_source = lambda source: nullcontext()
+    runner._steer_running_agent = lambda running_agent, payload: running_agent.steer(payload)
+    runner._fold_into_running_turn = Mock(return_value=None)
+    runner._queue_or_replace_pending_event = Mock()
+    runner._agent_has_active_subagents = Mock(return_value=False)
+    runner._session_has_compression_in_flight = AsyncMock(return_value=False)
+    if path.startswith("command"):
+        runner._peek_session_state = lambda key: SimpleNamespace(
+            turn=SimpleNamespace(agent=agent if path == "command" else None))
+        runner._delivery_adapter_for = Mock(return_value=object())
+        runner._queue_command_turn = AsyncMock(return_value=True)
+        await runner._busy_steer_command(event, "chat", source)
+    elif path.startswith("priority"):
+        runner._hm_busy_steer(event, agent, "chat")
+    else:
+        await runner._resolve_busy_steer_or_redirect(event, "chat", "interrupt" if path == "redirect" else "steer", agent)
+
+    expected = '[Replying to: "second quote"]\n\nsecond reply'
+    if path == "command_queue":
+        queued = runner._queue_command_turn.call_args.args[2]
+    elif path == "priority_queue":
+        queued = runner._queue_or_replace_pending_event.call_args.args[1]
+    else:
+        queued = None
+    if path != "command_queue":
+        payload = (agent.redirect if path == "redirect" else agent.steer).call_args.args[0]
+        assert payload.endswith("\n\n" + expected)
+        assert payload.count("[Replying to:") == 1
+    if queued is not None:
+        assert GatewayRunner._prepend_inbound_reply_context(queued, source, queued.text) == expected
+    assert event.text == text
+    assert event.reply_to_text == "second quote"
+
+
+def test_telegram_pending_merge_uses_routed_cron_marker(monkeypatch, tmp_path):
+    from gateway.rich_sent_store import record_marker
+    from gateway.run import _profile_runtime_scope
+    from gateway.session_identity import resolve_identity
+
+    transport, runtime = tmp_path / "transport", tmp_path / "runtime"
+    transport.mkdir()
+    runtime.mkdir()
+    source = _source()
+    source.profile = "team"
+    runner = _make_runner()
+    runner.config.multiplex_profiles = True
+    runner._primary_profile_name = "default"
+    monkeypatch.setattr(runner, "_transport_owner", lambda source: None)
+    monkeypatch.setattr(runner, "_resolve_profile_home_for_source", lambda source: runtime)
+    resolve_identity(source, runner=runner, primary_home=transport)
+    for home, label in ((transport, "transport"), (runtime, "runtime")):
+        with _profile_runtime_scope(home, hydrate_secrets=False):
+            record_marker(f"telegram:{source.chat_id}", ["42"], "cron_delivery", f"Cronjob Response: {label}")
+
+    opener = MessageEvent(text="first", source=source)
+    reply = MessageEvent(text="second", source=source, reply_to_message_id="42", reply_to_text="report continuation")
+    with _profile_runtime_scope(transport, hydrate_secrets=False):
+        merge_pending_message_event({"chat": opener}, "chat", reply, merge_text=True)
+
+    assert opener.text.startswith("first\n[Replying to an earlier scheduled cron delivery")
+    assert opener.text.endswith('Cronjob Response: runtime\n…\nreport continuation"]\n\nsecond')
+    assert "Cronjob Response: transport" not in opener.text

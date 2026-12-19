@@ -9,7 +9,15 @@ about the report, and is framed as reference material the new message has to sel
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Awaitable, Callable, Optional
+import re
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+
+from gateway.session_identity import identity_of
+
+if TYPE_CHECKING:
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
 
 # The ``cron.wrap_response`` header (cron/scheduler_delivery.py); unwrapped deliveries carry no marker.
 CRON_DELIVERY_PREFIX = "Cronjob Response: "
@@ -79,3 +87,46 @@ def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Opt
         )
     who = " your previous message" if own_message else ""
     return f'[Replying to{who}: "{reply_text}"]'
+
+
+_REPLY_ATTACHMENT_DESCRIPTOR = re.compile(r"(\[[a-z]+ '[^\r\n]+?': attachment )([1-9][0-9]*)( of this message\])")
+
+
+def render_event_reply(
+    event: MessageEvent, text: str | None = None, *, source: SessionSource | None = None,
+    attachment_offset: int = 0, early: bool = False,
+) -> str:
+    """Render the pointer immediately before this reply, without changing the event.
+
+    Keep the full quote even when it is already in history: it identifies which message the
+    user means. When merging media, shift descriptors in the quote, not in the user's text.
+    """
+    if text is None:
+        text = event.text or ""
+    if not getattr(event, "reply_to_text", None) or not event.reply_to_message_id:
+        return text
+    quote = str(event.reply_to_text)
+    if attachment_offset and event.media_urls:
+        media_count = len(event.media_urls)
+
+        def rebase(match: re.Match[str]) -> str:
+            position = match[2]
+            if len(position) > len(str(media_count)) or int(position) > media_count:
+                return match[0]
+            return f"{match[1]}{int(position) + attachment_offset}{match[3]}"
+
+        quote = _REPLY_ATTACHMENT_DESCRIPTOR.sub(rebase, quote)
+    source = source or event.source
+    replied_to = (source.platform, source.chat_id, event.reply_to_message_id) if source else None
+    scope = nullcontext()
+    if early and source:
+        # Adapter buffering can run under the transport home; ingress has already pinned the route.
+        if (identity := identity_of(source)) is None:
+            replied_to = None  # No owning home: preserve the quote but never query the ambient store.
+        else:
+            from gateway.run import _profile_runtime_scope
+            scope = _profile_runtime_scope(identity.runtime_home, hydrate_secrets=False)
+    with scope:
+        pointer = reply_pointer(quote, own_message=bool(getattr(event, "reply_to_is_own_message", False)),
+                                replied_to=replied_to)
+    return f"{pointer}\n\n{text}"

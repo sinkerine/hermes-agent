@@ -105,11 +105,11 @@ documents. An executor working alone in a step is the integrator.
 
 **Independent Test**: Quote a deleted message; one turn runs, with the new text and an unavailable note.
 
-- [ ] T013 [P] [US5] Write failing tests, then implement in plugins/platforms/matrix/quoted_reply.py and tests/plugins/platforms/matrix/test_quoted_reply.py: fixed reasons for deleted, forbidden, missing, undecryptable and timed-out messages and for failed or oversized images; keep captions, names and authors; never use inline text to restore a deleted message; exactly one event per reply; no raw errors, URLs or keys in the text (Q6, Q7; FR-011, SC-004, SC-005)
-- [ ] T014 [P] Write failing tests in tests/gateway/test_reply_to_injection.py that a second quoted message keeps its quote beside its own text when batched, merged as pending, steered and redirected, that no quote appears twice, and that messages without quotes are unchanged (Q10; SC-006)
-- [ ] T015 [P] Add one helper to gateway/inbound_reply_context.py that renders an event's text with its reply pointer (R8); use it in `_enqueue_text_event` and `merge_pending_message_event` in gateway/platforms/base.py, the steer and redirect paths in gateway/run_busy.py, and the steer and prepend paths in gateway/run_inbound.py
-- [ ] T016 [US5] Integrate both lanes and rerun tests/plugins/platforms/matrix/test_quoted_reply.py and tests/gateway/test_reply_to_injection.py on the result
-- [ ] T017 [US5] Verifier: without E2E, run the Matrix and gateway suites from quickstart.md, the other platforms' batching, merge and steer tests, and `python scripts/check` on frozen source
+- [X] T013 [P] [US5] Write failing tests, then implement in plugins/platforms/matrix/quoted_reply.py and tests/plugins/platforms/matrix/test_quoted_reply.py: fixed reasons for deleted, forbidden, missing, undecryptable and timed-out messages and for failed or oversized images; keep captions, names and authors; never use inline text to restore a deleted message; exactly one event per reply; no raw errors, URLs or keys in the text (Q6, Q7; FR-011, SC-004, SC-005)
+- [X] T014 [P] Write failing tests in tests/gateway/test_reply_to_injection.py that a second quoted message keeps its quote beside its own text when batched, merged as pending, steered and redirected, that no quote appears twice, and that messages without quotes are unchanged (Q10; SC-006)
+- [X] T015 [P] Add one helper to gateway/inbound_reply_context.py that renders an event's text with its reply pointer (R8); use it in `_enqueue_text_event` and `merge_pending_message_event` in gateway/platforms/base.py, the steer and redirect paths in gateway/run_busy.py, and the steer and prepend paths in gateway/run_inbound.py
+- [X] T016 [US5] Integrate both lanes and rerun tests/plugins/platforms/matrix/test_quoted_reply.py and tests/gateway/test_reply_to_injection.py on the result
+- [X] T017 [US5] Verifier: without E2E, run the Matrix and gateway suites from quickstart.md, the other platforms' batching, merge and steer tests, and `python scripts/check` on frozen source
 
 ### Execution
 

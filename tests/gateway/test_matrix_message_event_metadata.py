@@ -273,7 +273,7 @@ async def test_reply_to_bot_under_require_mention_keeps_reply_author(monkeypatch
     assert msg.reply_to_message_id == "$bot_msg"
     assert msg.reply_to_author_id == "@hermes:example.org"
     assert msg.reply_to_author_name == "hermes"
-    assert msg.reply_to_text == "did you check the logs?"
+    assert msg.reply_to_text == "did you check the logs?\n[quoted message unavailable: lookup failed]"
     assert msg.text == "hello there"
 
 
@@ -289,7 +289,7 @@ async def test_reply_with_explicit_mention_still_strips_it_from_reply_text(monke
 
     msg = adapter.handle_message.await_args.args[0]
     assert msg.reply_to_author_id == "@carol:example.org"
-    assert msg.reply_to_text == "carol: original question"
+    assert msg.reply_to_text == "carol: original question\n[quoted message unavailable: lookup failed]"
     assert msg.text == "because reasons"
 
 
@@ -307,3 +307,108 @@ async def test_plain_blockquote_without_reply_is_stripped_whole(monkeypatch):
     assert msg.reply_to_message_id is None
     assert "@hermes:example.org" not in msg.text
     assert "thanks" in msg.text
+
+
+@pytest.fixture
+def routed_cron_reply(monkeypatch, tmp_path):
+    from gateway.config import GatewayConfig, Platform
+    from gateway.profile_routing import parse_profile_routes
+    from gateway.rich_sent_store import record_marker
+    from gateway.run import GatewayRunner, _profile_runtime_scope
+
+    transport = tmp_path / "transport"
+    runtime = transport / "profiles" / "team"
+    runtime.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(transport))
+    monkeypatch.setattr("hermes_constants.get_process_hermes_home", lambda: transport)
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda name: runtime if name == "team" else transport)
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda name: True)
+    monkeypatch.setattr("hermes_cli.profiles.profiles_to_serve", lambda *args, **kwargs: [
+        ("default", transport), ("team", runtime),
+    ])
+    adapter = _make_adapter(monkeypatch=monkeypatch)
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(multiplex_profiles=True, platforms={Platform.MATRIX: adapter.config})
+    runner.config.profile_routes = parse_profile_routes([
+        {"name": "matrix-team", "platform": "matrix", "profile": "team", "chat_id": "!room1:example.org"},
+    ])
+    runner._primary_profile_name = "default"
+    runner.adapters = {Platform.MATRIX: adapter}
+    runner._profile_adapters = {"team": {}}
+    runner._is_user_authorized_for_source = lambda source: True
+    adapter.gateway_runner = runner
+    for home, label in ((transport, "transport"), (runtime, "runtime")):
+        with _profile_runtime_scope(home, hydrate_secrets=False):
+            record_marker("matrix:!room1:example.org", ["$quoted"], "cron_delivery", f"Cronjob Response: {label}")
+    return adapter, runner, transport, runtime
+
+
+@pytest.mark.asyncio
+async def test_matrix_ingress_batch_renders_quote_from_routed_profile(routed_cron_reply):
+    from gateway.run import _profile_runtime_scope
+    from gateway.session_identity import identity_of
+
+    adapter, runner, transport, runtime = routed_cron_reply
+    adapter._text_batch_delay_seconds = 60
+    with _profile_runtime_scope(transport, hydrate_secrets=False):
+        try:
+            await adapter._on_room_message(_make_event("first"))
+            await adapter._on_room_message(_make_event(
+                "> <@bob:example.org> report continuation\n\nsecond",
+                event_id="$second", in_reply_to_event_id="$quoted",
+            ))
+            key, = adapter._pending_text_batches
+            await adapter._flush_text_batch_now(key)
+        finally:
+            for task in adapter._pending_text_batch_tasks.values():
+                task.cancel()
+    batch = adapter.handle_message.await_args.args[0]
+    assert identity_of(batch.source).runtime_home == runtime
+    with runner._profile_scope_for_source(batch.source):
+        rendered = runner._prepend_inbound_reply_context(batch, batch.source, batch.text)
+    assert rendered.startswith("first\n[Replying to an earlier scheduled cron delivery")
+    assert "Cronjob Response: runtime\n…\nbob: report continuation" in rendered
+    assert "Cronjob Response: transport" not in rendered
+    assert rendered.endswith("\n\nsecond")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["pending", "debounce", "priority_redirect", "unresolved"])
+async def test_matrix_early_reply_context_does_not_read_transport_marker(routed_cron_reply, path):
+    from unittest.mock import Mock
+
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import _profile_runtime_scope
+    from gateway.session_identity import identity_of
+
+    adapter, runner, transport, runtime = routed_cron_reply
+    source = adapter.build_source(chat_id="!room1:example.org", chat_type="dm", user_id="@alice:example.org")
+    with _profile_runtime_scope(transport, hydrate_secrets=False):
+        if path != "unresolved":
+            assert adapter._canonicalize(source).runtime_home == runtime
+        assert (identity_of(source) is None) == (path == "unresolved")
+        opener = MessageEvent(text="first", source=source)
+        reply = MessageEvent(text="second", source=source, reply_to_message_id="$quoted",
+                             reply_to_text="report continuation")
+        if path == "priority_redirect":
+            agent = SimpleNamespace(redirect=Mock(return_value=True), _supports_active_turn_redirect=True)
+            runner._fold_into_running_turn = Mock(return_value=None)
+            await runner._hm_busy_interrupt(reply, source, agent, "chat")
+            rendered = agent.redirect.call_args.args[0]
+        elif path == "debounce":
+            await adapter._queue_text_debounce("chat", opener)
+            await adapter._queue_text_debounce("chat", reply)
+            assert await adapter._flush_text_debounce_now("chat")
+            rendered = adapter._pending_messages["chat"].text
+        else:
+            merge_pending_message_event({"chat": opener}, "chat", reply, merge_text=True)
+            rendered = opener.text
+
+    assert "Cronjob Response: transport" not in rendered
+    assert rendered.count("[Replying to") == 1
+    assert rendered.endswith("\n\nsecond")
+    if path == "unresolved":
+        assert '[Replying to: "report continuation"]' in rendered
+    else:
+        assert "Cronjob Response: runtime\n…\nreport continuation" in rendered

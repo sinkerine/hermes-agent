@@ -1,5 +1,6 @@
 """Matrix quote retrieval, authorization and model-facing reply context."""
 
+import asyncio
 import base64
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,10 +11,13 @@ import pytest
 from gateway.config import GatewayConfig, PlatformConfig
 from gateway.platforms.event import MessageType
 from gateway.run import GatewayRunner
+from plugins.platforms.matrix import quoted_reply
 from plugins.platforms.matrix.adapter import MatrixAdapter
+from plugins.platforms.matrix.media_download import MatrixMediaTooLarge
 
 matrix_types = pytest.importorskip("mautrix.types", reason="requires the matrix extra")
 crypto = pytest.importorskip("mautrix.crypto.attachments", reason="requires the matrix extra")
+matrix_errors = pytest.importorskip("mautrix.errors", reason="requires the matrix extra")
 
 ROOM = '!room:example.org'
 BOT = '@bot:example.org'
@@ -128,16 +132,71 @@ async def test_bundled_edit_requires_matching_sender_and_type(adapter, encrypted
 
 
 @pytest.mark.asyncio
-async def test_failed_lookup_keeps_inline_fallback_but_redaction_does_not(adapter):
-    body = '> <@bob:example.org> cached words\n\nCan you clarify?'
+@pytest.mark.parametrize(('error', 'reason', 'inline'), [
+    (matrix_errors.MForbidden(403, 'private detail'), 'no access', False),
+    (matrix_errors.MatrixUnknownRequestError(404, 'private detail', 'M_NOT_FOUND'), 'not found', False),
+    (ConnectionError('M_FORBIDDEN mxc://example.org/private private-key'), 'lookup failed', True),
+])
+async def test_quote_lookup_errors_use_fixed_reasons(adapter, error, reason, inline):
     request = adapter._client.api.request
-    request.side_effect = ConnectionError('unreachable')
-    assert (await deliver(adapter, body=body)).reply_to_text == 'Bob: cached words'
-    request.side_effect = None
-    request.return_value = {**matrix_event(content={}), 'unsigned': {'redacted_because': {}}}
-    event = await deliver(adapter, body=body, event_id='$second')
+    request.side_effect = error
+    body = '> <@bob:example.org> cached words\n\nCan you clarify?' if inline else 'Can you clarify?'
+    event = await deliver(adapter, body=body)
+    request.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once_with(event)
     assert event.text == 'Can you clarify?'
-    assert event.reply_to_text is None
+    prefix = 'Bob: cached words\n' if inline else ''
+    assert event.reply_to_text == f'{prefix}[quoted message unavailable: {reason}]'
+
+
+@pytest.mark.asyncio
+async def test_redacted_quote_disregards_inline_fallback(adapter):
+    adapter._client.api.request.return_value = {
+        **matrix_event(content={}), 'unsigned': {'redacted_because': {}},
+    }
+    event = await deliver(adapter, body='> <@bob:example.org> deleted words\n\nCan you clarify?')
+    adapter.handle_message.assert_awaited_once_with(event)
+    assert event.text == 'Can you clarify?'
+    assert event.reply_to_text == '[quoted message unavailable: deleted]'
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
+    runner.adapters = {}
+    prompt = await runner._prepare_inbound_message_text(event=event, source=event.source, history=[])
+    assert prompt.split('\n\n', 1)[0] == '[Replying to: "[quoted message unavailable: deleted]"]'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('has_crypto', [False, True])
+async def test_undecryptable_quote(adapter, has_crypto):
+    adapter._client.api.request.return_value = matrix_event(event_type='m.room.encrypted', content={
+        'algorithm': 'm.megolm.v1.aes-sha2', 'session_id': 'private-session', 'ciphertext': 'fixture only',
+    })
+    if has_crypto:
+        decrypt = AsyncMock(side_effect=matrix_errors.SessionNotFound('private-session'))
+        adapter._client.crypto = SimpleNamespace(decrypt_megolm_event=decrypt)
+    event = await deliver(adapter)
+    adapter.handle_message.assert_awaited_once_with(event)
+    assert event.reply_to_text == '[quoted message unavailable: could not be decrypted]'
+
+
+@pytest.mark.asyncio
+async def test_hanging_quote_cancels_lookup_and_delivers_one_reply(adapter, monkeypatch):
+    cancelled = asyncio.Event()
+
+    async def hang(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(quoted_reply, '_QUOTE_LOOKUP_TIMEOUT_SECONDS', 0.01, raising=False)
+    adapter._client.api.request.side_effect = hang
+    event = await asyncio.wait_for(deliver(adapter), timeout=1)
+    assert cancelled.is_set()
+    adapter._client.api.request.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once_with(event)
+    assert event.text == 'Can you clarify?'
+    assert event.reply_to_text == '[quoted message unavailable: timed out]'
 
 
 @pytest.mark.asyncio
@@ -260,19 +319,39 @@ async def test_quoted_image_uses_local_cache_after_own_media(
 
 
 @pytest.mark.asyncio
-async def test_failed_quoted_image_does_not_fall_back_to_http(adapter, monkeypatch):
-    adapter._client.api.request.return_value = matrix_event(BOT, content={
-        'msgtype': 'm.image', 'body': 'Caption', 'filename': 'quoted.png',
-        'url': 'mxc://example.org/quoted',
-    })
-    download = AsyncMock(side_effect=ConnectionError('private transport error'))
+@pytest.mark.parametrize(('url', 'error', 'encrypted', 'reason'), [
+    ('mxc://example.org/quoted', ConnectionError('private transport error'), False, 'download failed'),
+    ('mxc://example.org/quoted', MatrixMediaTooLarge('private size detail'), False, 'too large'),
+    ('mxc://example.org/quoted', None, True, 'could not be decrypted'),
+    ('mxc://example.org/quoted', None, False, 'too large'),
+    ('https://example.org/private', None, False, 'invalid URL'),
+    ('mxc://example.org/', None, False, 'invalid URL'),
+])
+async def test_unavailable_quoted_image_keeps_caption_filename_and_author(adapter, monkeypatch, url, error,
+                                                                         encrypted, reason):
+    content = {'msgtype': 'm.image', 'body': 'Caption', 'filename': 'quoted.png'}
+    if encrypted:
+        content['file'] = {'url': url, 'key': 'private-key'}  # No hash or IV.
+    else:
+        content['url'] = url
+    declared_oversize = reason == 'too large' and error is None
+    if declared_oversize:
+        content['info'] = {'size': adapter._max_media_bytes + 1}
+    adapter._client.api.request.return_value = matrix_event(content=content)
+    download = AsyncMock(return_value=PNG_QUOTED, side_effect=error)
     monkeypatch.setattr('plugins.platforms.matrix.adapter.download_mxc_capped', download)
     event = await deliver(adapter)
-    download.assert_awaited_once()
+    if reason == 'invalid URL' or declared_oversize or encrypted:
+        download.assert_not_awaited()
+    else:
+        download.assert_awaited_once()
+    adapter.handle_message.assert_awaited_once_with(event)
     assert not event.media_urls
     assert not event.media_types
     assert not event.media_filenames
-    assert event.reply_to_text == 'Caption'
+    assert event.reply_to_author_id == BOB
+    assert event.reply_to_author_name == 'Bob'
+    assert event.reply_to_text == f"Bob: Caption\n[image 'quoted.png': unavailable, {reason}]"
 
 
 @pytest.mark.asyncio
@@ -314,7 +393,7 @@ async def test_generated_sender_pill_fallback_is_stripped(adapter, emote_marker)
     assert event.text == 'my question'
     assert event.reply_to_author_id == BOT
     assert event.reply_to_is_own_message is True
-    assert event.reply_to_text == 'generated fallback'
+    assert event.reply_to_text == 'generated fallback\n[quoted message unavailable: lookup failed]'
 
 
 @pytest.mark.asyncio

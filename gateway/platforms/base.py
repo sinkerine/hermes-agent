@@ -19,6 +19,7 @@ import uuid
 import weakref
 from abc import ABC, abstractmethod
 from hermes_dir_acl import make_user_dir, unusable_dir_remedy
+from gateway.inbound_reply_context import render_event_reply
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
@@ -429,7 +430,7 @@ def is_host_excluded_by_no_proxy(hostname: str, no_proxy_value: str | None = Non
 
 
 import dataclasses
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Any, Callable, Awaitable, Tuple, Union
 
@@ -1496,6 +1497,7 @@ class TextDebounceState:
     task: asyncio.Task | None
     first_ts: float
     last_ts: float
+    delivery_reply_to: str | None = None  # Feishu/Telegram may use it instead of the inbound quote id.
 
     def cancel_timer(self, *, unless: asyncio.Task | None = None) -> None:
         """Cancel the pending flush timer (if live and not ``unless``)."""
@@ -1677,18 +1679,17 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         both_photo = existing_is_photo and incoming_is_photo
         incoming_has_media = bool(event.media_urls)
 
-        incoming_inline_flags: list[Optional[bool]] = []
+        incoming_inline_flags = pad_inline_flags(event) if incoming_has_media else []
         if incoming_has_media:
             existing.media_text_inlined = pad_inline_flags(existing)
-            incoming_inline_flags = pad_inline_flags(event)
-        # A photo burst always absorbs; otherwise merge only when media is involved on either
-        # side. Captions merge in every absorbing case.
+        # Photo bursts always absorb; otherwise a media attachment makes the captions one turn.
         if both_photo or existing.media_urls or incoming_has_media:
+            incoming_text = render_event_reply(event, attachment_offset=len(existing.media_urls or ()), early=True)
             if both_photo or incoming_has_media:
                 existing.extend_media(event)
                 existing.media_text_inlined.extend(incoming_inline_flags)
-            if event.text:
-                existing.text = BasePlatformAdapter._merge_caption(existing.text, event.text)
+            if incoming_text:
+                existing.text = BasePlatformAdapter._merge_caption(existing.text, incoming_text)
             existing.absorb_turn_input(event)
             if existing_is_photo or incoming_is_photo:
                 existing.message_type = MessageType.PHOTO
@@ -1700,10 +1701,9 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
                 if hasattr(existing, attr):
                     delattr(existing, attr)
             return
-        both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
-        if merge_text and both_text:
-            if event.text:
-                existing.text = _append_text(existing.text, event.text)
+        if merge_text and existing_type == event.message_type == MessageType.TEXT:
+            if incoming_text := render_event_reply(event, early=True):
+                existing.text = _append_text(existing.text, incoming_text)
             existing.absorb_turn_input(event)
             return
     pending_messages[session_key] = event
@@ -2445,8 +2445,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if existing is None:
             existing = self._pending_text_batches[key] = event
         else:
-            if event.text:
-                existing.text = _append_text(existing.text, event.text)
+            if incoming_text := render_event_reply(event, attachment_offset=len(existing.media_urls or ()), early=True):
+                existing.text = _append_text(existing.text, incoming_text)
             if event.media_urls:
                 existing.media_text_inlined = pad_inline_flags(existing) + pad_inline_flags(event)
                 existing.extend_media(event)
@@ -3698,13 +3698,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         store = self._text_debounce_store()
         state = store.get(session_key)
         if state is not None and not self._can_merge_text_debounce_events(state.event, event):
-            # Preserve sender attribution: flush the buffer as the next turn, new sender starts
-            # fresh.
+            # Flush first to preserve sender attribution across the two turns.
             await self._flush_text_debounce_now(session_key)
-            state = store.get(session_key)
-            if state is not None and not self._can_merge_text_debounce_events(state.event, event):
-                existing_pending = self._pending_messages.get(session_key)
-                if existing_pending is not None and self._can_merge_text_debounce_events(existing_pending, event):
+            if (state := store.get(session_key)) is not None and not self._can_merge_text_debounce_events(state.event, event):
+                if (pending := self._pending_messages.get(session_key)) and self._can_merge_text_debounce_events(pending, event):
                     merge_pending_message_event(self._pending_messages, session_key, event, merge_text=True)
                 return
         now = time.monotonic()
@@ -3712,19 +3709,19 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             state = TextDebounceState(event=event, task=None, first_ts=now, last_ts=now)
             store[session_key] = state
         else:
-            if event.text:
-                state.event.text = _append_text(state.event.text, event.text)
+            if incoming_text := render_event_reply(event, early=True):
+                state.event.text = _append_text(state.event.text, incoming_text)
             state.event.absorb_reply_expected(event)
-            latest_message_id = getattr(event, "message_id", None)
-            latest_anchor = latest_message_id or getattr(event, "reply_to_message_id", None)
-            if latest_message_id is not None:
-                state.event.message_id = str(latest_message_id)
-            if latest_anchor is not None and hasattr(state.event, "reply_to_message_id"):
-                state.event.reply_to_message_id = str(latest_anchor)
+            if event.message_id is not None:
+                state.event.message_id = str(event.message_id)
+            if (latest_anchor := event.message_id or event.reply_to_message_id) is not None:
+                if state.event.reply_to_text and state.event.reply_to_message_id:
+                    state.delivery_reply_to = str(latest_anchor)
+                else:
+                    state.event.reply_to_message_id = str(latest_anchor)
             state.last_ts = now
         state.cancel_timer()
-        delay = self._text_debounce_delay(session_key)
-        state.task = asyncio.create_task(self._flush_text_debounce(session_key, delay))
+        state.task = asyncio.create_task(self._flush_text_debounce(session_key, self._text_debounce_delay(session_key)))
 
     async def _flush_text_debounce(self, session_key: str, delay: float) -> None:
         """Timer task that flushes the debounced text buffer."""
@@ -3751,6 +3748,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if pending is not None and not self._can_merge_text_debounce_events(pending, state.event):
             return False
         store.pop(session_key, None)
+        if state.delivery_reply_to is not None:
+            state.event.reply_anchor_override = _reply_anchor_for_event(
+                replace(state.event, reply_to_message_id=state.delivery_reply_to))
         merge_pending_message_event(self._pending_messages, session_key, state.event, merge_text=True)
         return True
 

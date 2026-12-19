@@ -246,3 +246,45 @@ async def test_control_and_clarify_messages_bypass_text_debounce():
     adapter._message_handler.assert_awaited_once_with(answer)
     assert session_key not in adapter._text_debounce
     assert session_key not in adapter._pending_messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform, chat_type, thread_id, override, latest_id, expected_anchor", [
+    (Platform.MATRIX, "group", None, None, "latest", "latest"),
+    (Platform.FEISHU, "group", "topic", None, "latest", "latest"),
+    (Platform.FEISHU, "group", "topic", None, None, "latest-quote"),
+    (Platform.TELEGRAM, "dm", "topic", None, "latest", "latest"),
+    (Platform.TELEGRAM, "dm", "topic", None, None, "middle"),
+    (Platform.TELEGRAM, "group", "topic", None, "latest", None),
+    (Platform.TELEGRAM, "dm", "topic", "", "latest", ""),
+    (Platform.FEISHU, "group", "topic", "redirected", "latest", "redirected"),
+])
+async def test_debounced_quotes_keep_cron_context_and_legacy_send_anchor(
+    monkeypatch, platform, chat_type, thread_id, override, latest_id, expected_anchor,
+):
+    from gateway.inbound_reply_context import render_event_reply
+    from gateway.platforms.base import _reply_anchor_for_event
+
+    monkeypatch.setattr("gateway.rich_sent_store.lookup_marker", lambda chat, msg, marker: (
+        "Cronjob Response: report" if msg == "opening-quote" else None
+    ))
+    adapter = _make_adapter()
+    source = SessionSource(platform=platform, chat_id="room", user_id="user", chat_type=chat_type,
+                           thread_id=thread_id)
+    opener = MessageEvent(text="first", source=source, message_id="opening", reply_anchor_override=override,
+                          reply_to_message_id="opening-quote", reply_to_text="report continuation")
+    middle = MessageEvent(text="middle", source=source, message_id="middle")
+    latest = MessageEvent(text="last", source=source, message_id=latest_id,
+                          reply_to_message_id="latest-quote", reply_to_text="another quote")
+    for event in (opener, middle, latest):
+        await adapter._queue_text_debounce("chat", event)
+    assert await adapter._flush_text_debounce_now("chat")
+    merged = adapter._pending_messages["chat"]
+
+    assert merged.reply_to_message_id == "opening-quote"
+    assert merged.message_id == (latest_id or "middle")
+    assert _reply_anchor_for_event(merged) == expected_anchor
+    rendered = render_event_reply(merged)
+    assert rendered.startswith("[Replying to an earlier scheduled cron delivery")
+    assert rendered.endswith('report continuation"]\n\nfirst\nmiddle\n[Replying to: "another quote"]\n\nlast')
+    assert rendered.count("[Replying to") == 2

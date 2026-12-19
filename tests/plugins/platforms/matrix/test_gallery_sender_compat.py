@@ -171,4 +171,5 @@ async def test_element_relation_mixins_without_reply_fallback(monkeypatch, relat
     received = assert_delivery(adapter, content, originals, content["body"])
     assert received.reply_to_message_id == (None if relation.get("is_falling_back") else "$reply")
     assert received.source.thread_id == relation.get("event_id")
-    assert not received.reply_to_text
+    expected_quote = None if relation.get("is_falling_back") else "[quoted message unavailable: lookup failed]"
+    assert received.reply_to_text == expected_quote

@@ -213,7 +213,7 @@ async def test_reply_and_thread_context(monkeypatch, relation, body, expected):
     assert received.raw_message is content
     if "m.in_reply_to" in relation:
         assert received.reply_to_message_id == "$reply"
-        assert received.reply_to_text == "bob: old text"
+        assert received.reply_to_text == "bob: old text\n[quoted message unavailable: lookup failed]"
         assert received.reply_to_author_id == "@bob:example.org"
     else:
         assert received.source.thread_id == "$root"

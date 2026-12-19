@@ -17,6 +17,8 @@ PNG = b'\x89PNG\r\n\x1a\n' + b'\x00' * 24
 CASES = [
     ('split-text', [('42', 'first half', False), ('42', 'second half', False)],
      [('first half\nsecond half', 0)]),
+    ('quoted-text', [('42', 'first reply', False), ('42', 'second reply', False)],
+     [('first reply\n[Replying to: "second quote"]\n\nsecond reply', 0)]),
     ('photo-burst', [('42', 'look', True), ('42', '', True)], [('look', 2)]),
     # Different senders never merge, and arrival order holds.
     ('two-senders', [('42', 'mine', False), ('43', 'theirs', False)], [('mine', 0), ('theirs', 0)]),
@@ -51,7 +53,7 @@ async def test_busy_burst_is_admitted_once(monkeypatch, tmp_path, case, follow_u
     executed = []
 
     async def turn(event, source, quick_key, run_generation):
-        executed.append(event.text)
+        executed.append(runner._prepend_inbound_reply_context(event, source, event.text))
         if event.text == 'A':
             running.set()
             await finish.wait()
@@ -63,6 +65,10 @@ async def test_busy_burst_is_admitted_once(monkeypatch, tmp_path, case, follow_u
 
     def event(sender, text, photo, n):
         source = adapter.build_source(chat_id='room', chat_type='group', user_id=sender)
+        if case == 'quoted-text' and n:
+            ordinal = 'first' if n == 1 else 'second'
+            return MessageEvent(text=text, source=source, message_id=f'm{n}',
+                                reply_to_message_id=f'q{n}', reply_to_text=f'{ordinal} quote')
         if not photo:
             return MessageEvent(text=text, source=source, message_id=f'm{n}')
         path = tmp_path / f'p{n}.png'
@@ -90,3 +96,5 @@ async def test_busy_burst_is_admitted_once(monkeypatch, tmp_path, case, follow_u
     finish.set()
     await async_wait_until(lambda: len(executed) >= 1 + len(expected), timeout=10, what='every merged turn executed')
     await asyncio.to_thread(runner.session_store.close_all_db_handles)
+    if case == 'quoted-text':
+        assert executed[1] == '[Replying to: "first quote"]\n\n' + expected[0][0]
