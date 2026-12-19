@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "presets": {
+    "e2e-roles": {
+      "version": "1.3.0",
+      "source": "local",
+      "manifest_hash": "sha256:8ace233312aff994a5507b80f3d2d11502f18de37600ead5f15fe87043d1f73b",
+      "enabled": true,
+      "priority": 5,
+      "registered_commands": {
+        "pi": [
+          "speckit.implement",
+          "speckit.tasks",
+          "speckit.constitution"
+        ]
+      },
+      "registered_skills": {},
+      "installed_at": "2026-12-19T10:55:05.275837+00:00"
+    }
+  }
+}
