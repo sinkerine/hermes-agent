@@ -16,7 +16,8 @@ documents. An executor working alone in a step is the integrator.
 
 **Purpose**: Settle the two questions that could change or block the work.
 
-- [ ] T001 Owner: capture `m.relates_to` from a deliberate thread quote and an ordinary thread message in the reported app, as described in specs/001-matrix-quoted-reply/quickstart.md. Stop and revise the plan if the deliberate quote has `is_falling_back: true`
+- [X] T001 Owner: capture `m.relates_to` from a deliberate thread quote and an ordinary thread message in the reported app, as described in specs/001-matrix-quoted-reply/quickstart.md. Stop and revise the plan if the deliberate quote has `is_falling_back: true`
+  - Closed by the T026 result on 2026-12-19: the owner confirmed quotes work in the real app. The raw `m.relates_to` payload was not captured.
 - [X] T002 Owner: approve specs/001-matrix-quoted-reply/spec.md, plan.md and tasks.md, plus the resource cost for running tests/e2e/core/platforms/test_matrix_quoted_reply.py at the end of Phases 5 and 7 and in final acceptance
 
 ### Execution
@@ -147,7 +148,7 @@ documents. An executor working alone in a step is the integrator.
 - [X] T023 Reviewer: review the full diff against spec.md, contracts/reply-context.md and the constitution, with attention to access checks, deleted content and the shared gateway change; at most three rounds
 - [X] T024 Integrator: fix confirmed Critical and Important findings in the affected files, with a test for each in tests/plugins/platforms/matrix/test_quoted_reply.py or tests/gateway/test_reply_to_injection.py; if there are none, record that
 - [X] T025 Verifier: final acceptance on frozen source; run every automated check in specs/001-matrix-quoted-reply/quickstart.md, including E2E
-- [ ] T026 Owner: repeat the screenshot scenario in the real app, per Manual acceptance in specs/001-matrix-quoted-reply/quickstart.md (SC-002)
+- [X] T026 Owner: repeat the screenshot scenario in the real app, per Manual acceptance in specs/001-matrix-quoted-reply/quickstart.md (SC-002)
 
 ### Execution
 
