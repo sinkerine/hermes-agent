@@ -263,3 +263,15 @@ async def test_direct_gallery_unexpected_failure_logs_sanitized_warning(monkeypa
     assert '$gallery-failure' in warning.message and 'item 1' in warning.message
     assert 'ConnectionError' in warning.message
     assert 'mxc://' not in caplog.text and 'secret-key' not in caplog.text and not warning.exc_info
+
+
+@pytest.mark.asyncio
+async def test_direct_gallery_preserves_mime_case_insensitive_audio(monkeypatch):
+    data = b'matrix audio bytes'
+    adapter = setup_adapter(monkeypatch, data=lambda url: data)
+    await adapter._on_room_message(event(gallery([
+        item(kind='m.audio', name='recording.mp3', info={'mimetype': 'Audio/MPEG'}),
+    ])))
+    received = adapter.handle_message.await_args.args[0]
+    assert received.media_types == ['audio/mpeg']
+    assert Path(received.media_urls[0]).read_bytes() == data

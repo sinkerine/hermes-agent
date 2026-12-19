@@ -9,7 +9,6 @@ import unicodedata
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from agent.message_sanitization import strip_internal_markup
 from gateway.platforms.event import MessageEvent, MessageType
 from . import adapter_gallery, adapter_media
 from .voice_mention import has_voice_marker
@@ -38,11 +37,11 @@ _DESCRIPTOR_FILENAME_TRANSLATION = str.maketrans({
 })
 
 
-def _escape_quote_prose(text: str | None) -> str | None:
+def _escape_quote_prose(adapter: MatrixAdapter, text: str | None) -> str | None:
     if text is None:
         return None
     return _QUOTE_DELIMITER_RE.sub(
-        lambda match: "［" if match[0] == "[" else "”", strip_internal_markup(text)
+        lambda match: "［" if match[0] == "[" else "”", adapter.strip_inbound_quote_markup(text)
     )
 
 
@@ -321,7 +320,7 @@ async def apply_quoted_reply(
     quote = await _extract_reply_context(adapter, room_id, event_id, quote_block)
     event.reply_to_message_id = quote.event_id
     event.reply_to_author_id = quote.author_id
-    event.reply_to_author_name = _escape_quote_prose(quote.author_name)
+    event.reply_to_author_name = _escape_quote_prose(adapter, quote.author_name)
     event.reply_to_is_own_message = quote.is_own
     prose, notes = await _attach_quoted_media(adapter, event, quote)
     if quote.author_name and not quote.is_own and (prose or notes):
@@ -330,4 +329,4 @@ async def apply_quoted_reply(
         notes.append(f"[quoted message unavailable: {quote.unavailable}]")
     # Generated descriptors start on a new line, so a partial descriptor in prose cannot
     # capture their closing delimiters. Escape the complete author/caption pair before that join.
-    event.reply_to_text = "\n".join(filter(None, (_escape_quote_prose(prose), *notes))) or None
+    event.reply_to_text = "\n".join(filter(None, (_escape_quote_prose(adapter, prose), *notes))) or None

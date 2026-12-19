@@ -28,6 +28,13 @@ _ITEM_KINDS = {
 }
 
 
+
+def classify_inbound_media(msgtype: str, mime: str, content: dict) -> tuple[MessageType, str, bool]:
+    kind, default_mime = _ITEM_KINDS.get(msgtype, _ITEM_KINDS["m.file"])
+    is_voice = kind == MessageType.AUDIO and has_voice_marker(content)
+    return (MessageType.VOICE if is_voice else kind), mime or default_mime, is_voice
+
+
 @dataclass(frozen=True)
 class GalleryItem:
     position: int
@@ -86,8 +93,9 @@ def parse_media_item(item: object, position: int, max_media_bytes: int) -> Galle
     if kind == MessageType.AUDIO and has_voice_marker(item):
         kind = MessageType.VOICE
     mime = info.get("mimetype")
-    if not isinstance(mime, str) or not mime or (kind in {MessageType.PHOTO, MessageType.AUDIO, MessageType.VOICE}
-                                                and not mime.startswith(default_mime.split("/")[0] + "/")):
+    mime = mime.lower() if isinstance(mime, str) else ""
+    if not mime or (kind in {MessageType.PHOTO, MessageType.AUDIO, MessageType.VOICE}
+                    and not mime.startswith(default_mime.split("/")[0] + "/")):
         mime = default_mime
     return GalleryItem(position, itemtype, kind, filename, mime, url, encrypted)
 

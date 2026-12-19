@@ -29,6 +29,7 @@ from gateway.platforms.session_model import _SessionModelSettingsMixin
 from utils import normalize_proxy_url, unlink_files_older_than
 from agent.file_safety import is_project_env_basename
 from agent.i18n import t
+from agent.message_sanitization import strip_internal_markup
 from agent.retry_utils import jittered_backoff
 from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy as _should_bypass_proxy
 
@@ -4627,24 +4628,23 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     @abstractmethod
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
-        """Get information about a chat/channel; dict with at least ``name``
-        and ``type`` ("dm", "group", "channel")."""
+        """Return at least ``name`` and ``type`` ("dm", "group", "channel")."""
 
     def toolsets_for_source(self, source: SessionSource) -> Optional[list[str]]:
-        """Per-source toolset override REPLACING ``platform_toolsets.<platform>``, or None
-        (default); validated via ``_get_platform_tools`` (webhook adapter pins per-route)."""
+        """Replace the platform toolsets for this source, or return None to use the defaults."""
         return None
 
     def format_message(self, content: str) -> str:
-        """Format a message for this platform (override for e.g. Telegram
-        MarkdownV2); default returns content as-is."""
+        """Format a message for this platform, leaving it unchanged by default."""
         return content
 
     @staticmethod
-    def truncate_message(content: str, max_length: int = 4096,
-                         len_fn: Optional[Callable[[str], int]] = None) -> list[str]:
-        """Split a long message into Markdown-safe chunks with ``(1/3)`` indicators: fences
-        close/reopen, inline code and links stay whole, pipe tables repeat their header.
-        ``len_fn`` overrides ``len`` (``utf16_len`` for Telegram). See ``base_chunking``."""
+    def strip_inbound_quote_markup(text: str) -> str:
+        """Remove internal markup before escaping untrusted quote delimiters."""
+        return strip_internal_markup(text) or ""
+
+    @staticmethod
+    def truncate_message(content: str, max_length: int = 4096, len_fn: Optional[Callable[[str], int]] = None) -> list[str]:
+        """Split into numbered, Markdown-safe chunks using ``len_fn`` (default ``len``)."""
         from gateway.platforms.base_chunking import chunk_markdown_message
         return chunk_markdown_message(content, max_length, len_fn)

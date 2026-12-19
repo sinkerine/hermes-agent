@@ -1256,14 +1256,12 @@ class GatewayBusySessionMixin:
         running_agent = _steer_state.turn.agent if _steer_state else None
 
         async def _queue_fallback(reply: str) -> Optional[str]:
+            # Turn-boundary fallback: queue the steer text as its own follow-up turn.
             adapter = self._delivery_adapter_for(source)
             if adapter and await self._queue_command_turn(quick_key, event, MessageEvent(
                 text=steer_text, message_type=MessageType.TEXT, source=event.source,
                 message_id=event.message_id, channel_prompt=event.channel_prompt,
                 channel_context=event.channel_context, edit_revision=event.edit_revision,
-                reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
-                reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
-                reply_to_is_own_message=event.reply_to_is_own_message,
             ), adapter, reply):
                 return None  # its commit sends the reply
             return reply

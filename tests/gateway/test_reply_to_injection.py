@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.platforms.base import BasePlatformAdapter, merge_pending_message_event
+from gateway.platforms.base import BasePlatformAdapter, _reply_anchor_for_event, merge_pending_message_event
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
@@ -299,7 +299,8 @@ async def test_busy_reply_renders_one_pointer_without_mutating_event(path):
         assert payload.endswith("\n\n" + expected)
         assert payload.count("[Replying to:") == 1
     if queued is not None:
-        assert GatewayRunner._prepend_inbound_reply_context(queued, source, queued.text) == expected
+        queued_text = "second reply" if path == "command_queue" else expected
+        assert GatewayRunner._prepend_inbound_reply_context(queued, source, queued.text) == queued_text
     assert event.text == text
     assert event.reply_to_text == "second quote"
 
@@ -332,3 +333,18 @@ def test_telegram_pending_merge_uses_routed_cron_marker(monkeypatch, tmp_path):
     assert opener.text.startswith("first\n[Replying to an earlier scheduled cron delivery")
     assert opener.text.endswith('Cronjob Response: runtime\n…\nreport continuation"]\n\nsecond')
     assert "Cronjob Response: transport" not in opener.text
+
+
+@pytest.mark.asyncio
+async def test_queued_feishu_steer_keeps_command_delivery_anchor():
+    runner = _make_runner()
+    source = SessionSource(platform=Platform.FEISHU, chat_id="chat", thread_id="thread")
+    event = MessageEvent(text="/steer next", source=source, message_id="command",
+                         reply_to_message_id="older", reply_to_text="older quote")
+    runner._peek_session_state = lambda key: None
+    runner._delivery_adapter_for = Mock(return_value=object())
+    runner._queue_command_turn = AsyncMock(return_value=True)
+    await runner._busy_steer_command(event, "chat", source)
+    queued = runner._queue_command_turn.await_args.args[2]
+    assert _reply_anchor_for_event(queued) == "command"
+    assert queued.text == "next" and queued.reply_to_message_id is None

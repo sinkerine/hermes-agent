@@ -83,7 +83,7 @@ from plugins.platforms.matrix.adapter_commands import _normalize_matrix_bang_com
 from plugins.platforms.matrix.command_publisher import MatrixCommandDescriptionsMixin
 from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, download_mxc_capped, read_body_capped
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
-from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
+from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, is_voice_event
 
 logger = logging.getLogger(__name__)
 
@@ -1942,6 +1942,9 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         logger.info("Matrix structured secret capture completed: success=%s", result.success)
         return True
 
+    def _is_queue_text_debounce_candidate(self, event: MessageEvent) -> bool:
+        return not event.media_urls and super()._is_queue_text_debounce_candidate(event)
+
     async def _handle_text_message(
         self, room_id: str, sender: str, event_id: str, event_ts: float, source_content: dict,
         relates_to: dict) -> None:
@@ -1968,9 +1971,14 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
             room_id, sender, event_id, _normalize_matrix_bang_command(body), source_content, relates_to)
         if msg_event is None:
             return
-        if msg_event.message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
+        if msg_event.message_type == MessageType.TEXT and not msg_event.media_urls and self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(msg_event)
         else:
+            if msg_event.media_urls:
+                if self._drop_unresolved(msg_event):
+                    return
+                await self._flush_text_batch_now(self._text_batch_key(msg_event))
+                await self._flush_text_debounce_now(self._event_session_key(msg_event))
             await self.handle_message(msg_event)
 
     async def _handle_media_message(
@@ -2001,7 +2009,7 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
                 logger.warning("[Matrix] Rejecting inbound encrypted media %s with non-MXC URL", event_id)
                 return
         is_encrypted_media = bool(file_content and isinstance(file_content, dict) and file_content.get("url"))
-        msg_type, media_type, is_voice_message = self._classify_inbound_media(msgtype, event_mimetype, source_content)
+        msg_type, media_type, is_voice_message = adapter_gallery.classify_inbound_media(msgtype, event_mimetype, source_content)
         # Gate (require_mention / allowed rooms) BEFORE the download: an unmentioned or
         # non-allowlisted room must not pull media onto the host only to drop it.
         # First await: mark a voice that may park in-flight so a concurrent bare mention waits for it.
@@ -2037,19 +2045,6 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
             media_filenames=[clean_attachment_filename(adapter_media.media_filename(source_content))] if media_urls else [])
         if msg_event is not None:
             await self.handle_message(msg_event)
-
-    @staticmethod
-    def _classify_inbound_media(
-            msgtype: str, event_mimetype: str, source_content: dict) -> tuple[MessageType, str, bool]:
-        """Map a Matrix media msgtype to (MessageType, mime type, is_voice_message)."""
-        if msgtype == "m.image":
-            return MessageType.PHOTO, event_mimetype or "image/png", False
-        if msgtype == "m.audio":
-            is_voice = has_voice_marker(source_content)
-            return (MessageType.VOICE if is_voice else MessageType.AUDIO), event_mimetype or "audio/ogg", is_voice
-        if msgtype == "m.video":
-            return MessageType.VIDEO, event_mimetype or "video/mp4", False
-        return MessageType.DOCUMENT, event_mimetype or "application/octet-stream", False
 
     async def _fetch_media_bytes(self, url: str, event_id: str, encrypted_file: dict | None) -> bytes | None:
         data = await download_mxc_capped(self._client, url, self._max_media_bytes)

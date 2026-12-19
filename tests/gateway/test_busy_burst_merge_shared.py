@@ -98,3 +98,20 @@ async def test_busy_burst_is_admitted_once(monkeypatch, tmp_path, case, follow_u
     await asyncio.to_thread(runner.session_store.close_all_db_handles)
     if case == 'quoted-text':
         assert executed[1] == '[Replying to: "first quote"]\n\n' + expected[0][0]
+
+
+@pytest.mark.asyncio
+async def test_google_chat_captioned_file_keeps_text_burst_admission():
+    from gateway.platforms.event import MessageType
+    from gateway.session_ingress_burst import _kind
+    from tests.gateway import test_google_chat
+    from unittest.mock import AsyncMock
+
+    adapter = test_google_chat.GoogleChatAdapter(test_google_chat._base_config())
+    adapter._busy_text_mode = 'queue'
+    adapter.set_authorization_check(lambda *args, **kwargs: True)
+    adapter._download_attachment = AsyncMock(return_value=('/tmp/cached.pdf', 'application/pdf'))
+    envelope = test_google_chat._make_chat_envelope(text='see attached', attachments=[{'contentName': 'x.pdf'}])
+    event = await adapter._build_message_event(envelope['chat']['messagePayload']['message'], envelope)
+    assert event.message_type == MessageType.TEXT and event.media_types == ['application/pdf']
+    assert _kind(adapter, event) == 'text'
