@@ -19,10 +19,12 @@ No persistent data is added.
 no pointer / compatibility pointer / command -> no lookup
 deliberate quote -> lookup -> readable -> media loaded | media partly or fully unavailable
                            -> unavailable (redacted, forbidden, missing, undecryptable, timed out)
-                              -> inline fallback text, when the client supplied it
+                              -> fixed notice, with inline fallback only for transient or decryption failures
 ```
 
-A redacted event is always unavailable; inline fallback text MUST NOT be used to restore it.
+Inline fallback text and author are retained only after a timeout, transport or homeserver error
+(5xx), rate limit (HTTP 429 or `M_LIMIT_EXCEEDED`), or a decryption failure. A missing, inaccessible, redacted, or rejected target
+(including room/ID mismatch or non-message event) shows only a fixed notice.
 
 ## Mapping to MessageEvent
 

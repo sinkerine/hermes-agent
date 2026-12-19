@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
+from agent.message_sanitization import strip_internal_markup
+from gateway.platforms.event import MessageEvent, MessageType
 from . import adapter_gallery, adapter_media
 from .voice_mention import has_voice_marker
 
@@ -22,6 +24,33 @@ logger = logging.getLogger(__name__)
 _MATRIX_REPLY_FALLBACK_PILL_RE = re.compile(r"^> (?:\* )?<(@[^:<>\s]+:[^<>\s]+)>[ \t]*(.*)$")
 _MATRIX_HTML_REPLY_RE = re.compile(r"<mx-reply(?:\s[^>]*)?>.*?</mx-reply\s*>", re.IGNORECASE | re.DOTALL)
 _QUOTE_LOOKUP_TIMEOUT_SECONDS = 10
+
+
+# Replace only the delimiter; lookaheads leave nested quote-like prose visible to this pass.
+_QUOTE_DELIMITER_RE = re.compile(
+    r"\[(?=Replying to|quoted message unavailable:[^\r\n]*\]|"
+    r"[a-z]+ '[^\r\n]+?': (?:attachment [1-9][0-9]* of this message|unavailable, [^\r\n]+?)\])"
+    r'|"(?=\][ \t]*(?:[\n\r\v\f\x85\u2028\u2029]|\Z))',
+)
+# Do not increase the UTF-8 byte length of a basename passed to the cache.
+_DESCRIPTOR_FILENAME_TRANSLATION = str.maketrans({
+    "[": "(", "]": ")", "'": "`", '"': "`", "\u2028": " ", "\u2029": " ",
+})
+
+
+def _escape_quote_prose(text: str | None) -> str | None:
+    if text is None:
+        return None
+    return _QUOTE_DELIMITER_RE.sub(
+        lambda match: "［" if match[0] == "[" else "”", strip_internal_markup(text)
+    )
+
+
+def _quote_display_name(name: str | None) -> str | None:
+    if name is None:
+        return None
+    one_line = " ".join(name.splitlines())
+    return "".join(char for char in one_line if not unicodedata.category(char).startswith("C"))
 
 
 def _extract_reply_fallback(body: str) -> tuple[str | None, str | None]:
@@ -112,7 +141,7 @@ async def _message_content(client, event: dict, room_id: str) -> dict:
     encrypted = Event.deserialize({**event, "room_id": room_id})
     decrypted = await client.crypto.decrypt_megolm_event(encrypted)
     if str(decrypted.type) != "m.room.message" or decrypted.sender != event["sender"]:
-        raise DecryptionError("Decrypted event does not match the Matrix message")
+        raise ValueError("Decrypted event does not match the Matrix message")
     return decrypted.content.serialize()
 
 
@@ -143,20 +172,24 @@ async def _fetch_quote(client, room_id: str, event_id: str) -> tuple[str | None,
     return event["sender"], content
 
 
-def _lookup_failure_reason(exc: Exception) -> str:
-    from mautrix.errors import DecryptionError, MatrixRequestError
+def _lookup_failure(exc: Exception) -> tuple[str, bool]:
+    """Return the fixed reason and whether an inline preview may be retained."""
+    from mautrix.errors import DecryptionError, MatrixConnectionError, MatrixRequestError
 
     if isinstance(exc, TimeoutError):
-        return "timed out"
+        return "timed out", True
     if isinstance(exc, DecryptionError):
-        return "could not be decrypted"
+        return "could not be decrypted", True
     if isinstance(exc, MatrixRequestError):
-        errcode = getattr(exc, "errcode", None)
-        if errcode in {"M_FORBIDDEN", "M_GUEST_ACCESS_FORBIDDEN", "M_UNAUTHORIZED"}:
-            return "no access"
-        if errcode == "M_NOT_FOUND":
-            return "not found"
-    return "lookup failed"
+        errcode, status = exc.errcode, exc.http_status
+        if status in {401, 403} or errcode in {
+            "M_FORBIDDEN", "M_GUEST_ACCESS_FORBIDDEN", "M_UNAUTHORIZED", "M_MISSING_TOKEN", "M_UNKNOWN_TOKEN",
+        }:
+            return "no access", False
+        if status == 404 or errcode == "M_NOT_FOUND":
+            return "not found", False
+        return "lookup failed", status == 429 or errcode == "M_LIMIT_EXCEEDED" or 500 <= status < 600
+    return "lookup failed", isinstance(exc, (ConnectionError, MatrixConnectionError))
 
 
 async def _extract_reply_context(
@@ -172,7 +205,9 @@ async def _extract_reply_context(
                 try:
                     fetched_author, content = await _fetch_quote(adapter._client, room_id, event_id)
                 except Exception as exc:  # health: allow BLE001 -- invalid or unreadable events must not drop the reply
-                    unavailable = _lookup_failure_reason(exc)
+                    unavailable, keep_fallback = _lookup_failure(exc)
+                    if not keep_fallback:
+                        text = author_id = None
                     logger.debug("Matrix quote lookup failed (%s)", type(exc).__name__)
                 else:
                     if content is None:
@@ -190,8 +225,8 @@ async def _extract_reply_context(
         logger.debug("Matrix quote lookup deadline expired")
     if author_id and not author_name:
         author_name = author_id.lstrip("@").split(":", 1)[0]
-    return QuotedReply(event_id, author_id, author_name, bool(author_id and adapter._is_self_sender(author_id)),
-                       text, content, unavailable)
+    return QuotedReply(event_id, author_id, _quote_display_name(author_name),
+                       bool(author_id and adapter._is_self_sender(author_id)), text, content, unavailable)
 
 
 _ATTACHMENT_DESCRIPTORS = {"m.image": "image", "m.audio": "audio", "m.video": "video", "m.file": "file"}
@@ -225,15 +260,10 @@ async def _attach_quoted_items(
     for position, raw in enumerate(raw_items, 1):
         itemtype = raw.get("itemtype") if isinstance(raw, dict) else None
         descriptor = _attachment_descriptor(raw, itemtype)
-        entry = entries.get(position)
-        if entry is None:
-            filename = clean_attachment_filename(adapter_media.media_filename(raw)) if isinstance(raw, dict) else ""
-            descriptions.append(f"[{descriptor} '{filename or descriptor}': unavailable, "
-                                f"beyond the {adapter_gallery.MAX_GALLERY_ITEMS}-item gallery limit]")
-            continue
-        filename = entry.filename or descriptor
-        result = await adapter_gallery.fetch_media_item(adapter, quote_id, entry) if isinstance(
-            entry, adapter_gallery.GalleryItem) else entry
+        entry = entries[position]
+        filename = (entry.filename or descriptor).translate(_DESCRIPTOR_FILENAME_TRANSLATION)
+        result = (await adapter_gallery.fetch_media_item(adapter, quote_id, replace(entry, filename=filename))
+                  if isinstance(entry, adapter_gallery.GalleryItem) else entry)
         if isinstance(result, adapter_gallery.GallerySkip):
             reason = _quote_failure_reason(result.reason, adapter._max_media_bytes)
             descriptions.append(f"[{descriptor} '{filename}': unavailable, {reason}]")
@@ -254,25 +284,35 @@ async def _attach_quoted_items(
     return descriptions
 
 
-async def _attach_quoted_media(adapter: MatrixAdapter, event: MessageEvent, quote: QuotedReply) -> str | None:
+async def _attach_quoted_media(
+    adapter: MatrixAdapter, event: MessageEvent, quote: QuotedReply,
+) -> tuple[str | None, list[str]]:
     content = quote.content or {}
     msgtype = content.get("msgtype")
     if not isinstance(msgtype, str):
-        return quote.text
+        return quote.text, []
     if msgtype in adapter_gallery.GALLERY_MSGTYPES:
         parsed = adapter_gallery.parse_gallery(content, max_media_bytes=adapter._max_media_bytes)
         if not parsed.total:
-            return "\n".join(filter(None, (quote.text, adapter_gallery.missing_items_note(0, [], 0))))
-        descriptions = await _attach_quoted_items(adapter, event, quote.event_id, content["itemtypes"],
-                                                 [*parsed.items, *parsed.skipped], gallery=True)
-        return "\n".join(filter(None, (quote.text, *descriptions)))
+            return quote.text, [adapter_gallery.missing_items_note(0, [], 0)]
+        descriptions = await _attach_quoted_items(
+            adapter, event, quote.event_id, content["itemtypes"][:adapter_gallery.MAX_GALLERY_ITEMS],
+            [*parsed.items, *parsed.skipped], gallery=True,
+        )
+        if parsed.over_limit:
+            count = parsed.over_limit
+            items = "item" if count == 1 else "items"
+            verb = "was" if count == 1 else "were"
+            descriptions.append(f"[Gallery: {count} {items} beyond the {adapter_gallery.MAX_GALLERY_ITEMS}-item "
+                                f"gallery limit {verb} not loaded]")
+        return quote.text, descriptions
     if msgtype not in _ATTACHMENT_DESCRIPTORS:
-        return quote.text
+        return quote.text, []
     raw = {**content, "itemtype": msgtype, "body": quote.text}
     entry = adapter_gallery.parse_media_item(raw, 1, adapter._max_media_bytes)
     descriptions = await _attach_quoted_items(adapter, event, quote.event_id, [raw], [entry], gallery=False)
     caption = quote.text if quote.text != adapter_media.media_filename(raw) else None
-    return "\n".join(filter(None, (caption, *descriptions)))
+    return caption, descriptions
 
 
 async def apply_quoted_reply(
@@ -281,11 +321,13 @@ async def apply_quoted_reply(
     quote = await _extract_reply_context(adapter, room_id, event_id, quote_block)
     event.reply_to_message_id = quote.event_id
     event.reply_to_author_id = quote.author_id
-    event.reply_to_author_name = quote.author_name
+    event.reply_to_author_name = _escape_quote_prose(quote.author_name)
     event.reply_to_is_own_message = quote.is_own
-    text = await _attach_quoted_media(adapter, event, quote)
-    if text:
-        event.reply_to_text = f"{quote.author_name}: {text}" if quote.author_name and not quote.is_own else text
+    prose, notes = await _attach_quoted_media(adapter, event, quote)
+    if quote.author_name and not quote.is_own and (prose or notes):
+        prose = f"{quote.author_name}: {prose}" if prose else f"{quote.author_name}:"
     if quote.unavailable:
-        notice = f"[quoted message unavailable: {quote.unavailable}]"
-        event.reply_to_text = f"{event.reply_to_text}\n{notice}" if event.reply_to_text else notice
+        notes.append(f"[quoted message unavailable: {quote.unavailable}]")
+    # Generated descriptors start on a new line, so a partial descriptor in prose cannot
+    # capture their closing delimiters. Escape the complete author/caption pair before that join.
+    event.reply_to_text = "\n".join(filter(None, (_escape_quote_prose(prose), *notes))) or None

@@ -248,3 +248,18 @@ def test_sender_wire_shape(count, encrypted):
     parsed = parse_gallery(content, max_media_bytes=100)
     assert len(parsed.items) == count and not parsed.skipped
     assert parsed.items[0].filename == "sender.png"
+
+
+@pytest.mark.asyncio
+async def test_direct_gallery_unexpected_failure_logs_sanitized_warning(monkeypatch, caplog):
+    adapter = setup_adapter(monkeypatch, data=ConnectionError('mxc://example.org/private secret-key'))
+    incoming = event(gallery([item()]), event_id='$gallery-failure')
+    await adapter._on_room_message(incoming)
+    received = adapter.handle_message.await_args.args[0]
+    assert 'download failed' in received.text
+    warnings = [record for record in caplog.records if record.levelname == 'WARNING']
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert '$gallery-failure' in warning.message and 'item 1' in warning.message
+    assert 'ConnectionError' in warning.message
+    assert 'mxc://' not in caplog.text and 'secret-key' not in caplog.text and not warning.exc_info

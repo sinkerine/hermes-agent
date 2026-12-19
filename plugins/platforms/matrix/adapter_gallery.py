@@ -144,7 +144,9 @@ def missing_items_note(total: int, missing: Sequence[GallerySkip], over_limit: i
     return note + "]"
 
 
-async def fetch_media_item(adapter: MatrixAdapter, event_id: str, item: GalleryItem) -> str | GallerySkip:
+async def fetch_media_item(
+    adapter: MatrixAdapter, event_id: str, item: GalleryItem, *, log_level: int = logging.DEBUG,
+) -> str | GallerySkip:
     from mautrix.errors import DecryptionError
 
     try:
@@ -164,7 +166,7 @@ async def fetch_media_item(adapter: MatrixAdapter, event_id: str, item: GalleryI
     except DecryptionError:
         return GallerySkip(item.position, item.filename, "could not be decrypted")
     except Exception as exc:  # health: allow BLE001 -- transport or cache failures must not drop the message
-        logger.debug("Matrix media item %d unavailable (%s)", item.position, type(exc).__name__)
+        logger.log(log_level, "Matrix media %s item %d unavailable (%s)", event_id, item.position, type(exc).__name__)
         return GallerySkip(item.position, item.filename, "download failed")
 
 
@@ -175,7 +177,7 @@ async def _fetch_gallery_items(
     reasons = {"too large": gallery_size_reason(adapter._max_media_bytes),
                "could not be decrypted": "download or decryption failed"}
     for item in items:
-        result = await fetch_media_item(adapter, event_id, item)
+        result = await fetch_media_item(adapter, event_id, item, log_level=logging.WARNING)
         if isinstance(result, GallerySkip):
             missing.append(GallerySkip(result.position, result.filename, reasons.get(result.reason, result.reason)))
             continue
