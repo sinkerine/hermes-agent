@@ -144,9 +144,9 @@ documents. An executor working alone in a step is the integrator.
 
 ## Phase 8: Review and Acceptance
 
-- [ ] T023 Reviewer: review the full diff against spec.md, contracts/reply-context.md and the constitution, with attention to access checks, deleted content and the shared gateway change; at most three rounds
-- [ ] T024 Integrator: fix confirmed Critical and Important findings in the affected files, with a test for each in tests/plugins/platforms/matrix/test_quoted_reply.py or tests/gateway/test_reply_to_injection.py; if there are none, record that
-- [ ] T025 Verifier: final acceptance on frozen source; run every automated check in specs/001-matrix-quoted-reply/quickstart.md, including E2E
+- [X] T023 Reviewer: review the full diff against spec.md, contracts/reply-context.md and the constitution, with attention to access checks, deleted content and the shared gateway change; at most three rounds
+- [X] T024 Integrator: fix confirmed Critical and Important findings in the affected files, with a test for each in tests/plugins/platforms/matrix/test_quoted_reply.py or tests/gateway/test_reply_to_injection.py; if there are none, record that
+- [X] T025 Verifier: final acceptance on frozen source; run every automated check in specs/001-matrix-quoted-reply/quickstart.md, including E2E
 - [ ] T026 Owner: repeat the screenshot scenario in the real app, per Manual acceptance in specs/001-matrix-quoted-reply/quickstart.md (SC-002)
 
 ### Execution
