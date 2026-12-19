@@ -139,6 +139,12 @@ per variant and a name → variant table (`tools/environments/`, its table still
   change-detectors or source-reading tests; host-specific behaviour is tested on that host with
   `@pytest.mark.platforms(...)`, never by faking `sys.platform`; tests never write to `~/.hermes/`.
 
+The user approved one worker from setup to teardown for `tests/e2e/core/platforms/test_matrix_quoted_reply.py`.
+
+```qex-e2e matrix-quoted-reply
+{"resources":{"cpu":2,"mem":"4GiB"},"timeout":"15m"}
+```
+
 ## Routing Table
 
 | Area | Read | Covers |

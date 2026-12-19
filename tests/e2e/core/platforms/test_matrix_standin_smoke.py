@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -280,3 +281,40 @@ def test_matrix_standin_state_power_level_defaults_and_overrides(levels, status)
             assert server.state_events(room_id, "test.state") == []
         else:
             assert server.state_events(room_id, "test.state")[0]["content"] == {"value": 1}
+
+
+def test_matrix_standin_room_event_lookup() -> None:
+    room, other = '!quote:standin.local', '!other:standin.local'
+    with MatrixStandin() as server, requests.Session() as client:
+        server.add_room(room, 'Quote', [BOT_USER_ID])
+        server.add_room(other, 'Other', [BOT_USER_ID])
+        client.headers['Authorization'] = f'Bearer {server.token}'
+        base = server.base_url + '/_matrix/client/v3/rooms'
+        original = server.post(room, BOT_USER_ID, 'First words')
+        latest = {'msgtype': 'm.text', 'body': 'Final answer'}
+        edit = server.post_content(room, BOT_USER_ID, {
+            'msgtype': 'm.text', 'body': '* Final answer', 'm.new_content': latest,
+            'm.relates_to': {'rel_type': 'm.replace', 'event_id': original},
+        })
+        url = f'{base}/{room}/event/{original}'
+        response = client.get(url, timeout=5)
+        assert response.status_code == 200
+        assert response.json()['content']['body'] == 'First words'
+        bundle = response.json()['unsigned']['m.relations']['m.replace']
+        assert bundle['event_id'] == edit
+        assert bundle['content']['m.new_content'] == latest
+        assert client.get(f'{base}/{other}/event/{original}', timeout=5).status_code == 404
+        server.fail('event', {'errcode': 'M_FORBIDDEN'}, status=403)
+        assert client.get(url, timeout=5).status_code == 403
+        server.set_event_delay(room, original, 0.02)
+        assert client.put(f'{base}/{room}/redact/{original}/1', json={}, timeout=5).ok
+        start = time.monotonic()
+        redacted = client.get(url, timeout=5).json()
+        assert time.monotonic() - start >= 0.02
+        assert redacted['content'] == {}
+        assert redacted['unsigned']['redacted_because']['type'] == 'm.room.redaction'
+        assert [(call.params['room_id'], call.params['event_id'], call.faulted)
+                for call in server.calls('event')] == [
+                    (room, original, False), (other, original, True),
+                    (room, original, True), (room, original, False),
+                ]

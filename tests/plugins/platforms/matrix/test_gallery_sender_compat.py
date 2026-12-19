@@ -166,8 +166,9 @@ async def test_html_caption_bot_pill_and_intentional_mention(monkeypatch):
 async def test_element_relation_mixins_without_reply_fallback(monkeypatch, relation):
     content, downloads, originals = element_gallery(relation=relation)
     adapter = sender_adapter(monkeypatch, downloads)
+    adapter._authorization_check = lambda *_args, **_kwargs: True
     await adapter._on_room_message(incoming(content))
     received = assert_delivery(adapter, content, originals, content["body"])
-    assert received.reply_to_message_id == "$reply"
+    assert received.reply_to_message_id == (None if relation.get("is_falling_back") else "$reply")
     assert received.source.thread_id == relation.get("event_id")
     assert not received.reply_to_text

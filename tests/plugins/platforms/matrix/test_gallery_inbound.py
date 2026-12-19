@@ -205,6 +205,7 @@ async def test_encryption_and_bad_hash(monkeypatch):
 ])
 async def test_reply_and_thread_context(monkeypatch, relation, body, expected):
     adapter = setup_adapter(monkeypatch)
+    adapter._authorization_check = lambda *_args, **_kwargs: True
     content = gallery(body=body, **{"m.relates_to": relation})
     await adapter._on_room_message(event(content))
     received = adapter.handle_message.await_args.args[0]
@@ -212,7 +213,7 @@ async def test_reply_and_thread_context(monkeypatch, relation, body, expected):
     assert received.raw_message is content
     if "m.in_reply_to" in relation:
         assert received.reply_to_message_id == "$reply"
-        assert received.reply_to_text == "old text"
+        assert received.reply_to_text == "bob: old text"
         assert received.reply_to_author_id == "@bob:example.org"
     else:
         assert received.source.thread_id == "$root"

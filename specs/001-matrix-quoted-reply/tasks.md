@@ -17,7 +17,7 @@ documents. An executor working alone in a step is the integrator.
 **Purpose**: Settle the two questions that could change or block the work.
 
 - [ ] T001 Owner: capture `m.relates_to` from a deliberate thread quote and an ordinary thread message in the reported app, as described in specs/001-matrix-quoted-reply/quickstart.md. Stop and revise the plan if the deliberate quote has `is_falling_back: true`
-- [ ] T002 Owner: approve specs/001-matrix-quoted-reply/spec.md, plan.md and tasks.md, plus the resource cost for running tests/e2e/core/platforms/test_matrix_quoted_reply.py at the end of Phases 5 and 7 and in final acceptance
+- [X] T002 Owner: approve specs/001-matrix-quoted-reply/spec.md, plan.md and tasks.md, plus the resource cost for running tests/e2e/core/platforms/test_matrix_quoted_reply.py at the end of Phases 5 and 7 and in final acceptance
 
 ### Execution
 
@@ -32,10 +32,10 @@ documents. An executor working alone in a step is the integrator.
 
 **Purpose**: Quote lookup shared by every story. No story can start before it is done.
 
-- [ ] T003 Extend tests/fakes/platforms/matrix_standin.py with `GET /rooms/{room}/event/{event}`, bundled `m.replace` edits, redacted events, forced errors and delays; record each request; cover it in tests/e2e/core/platforms/test_matrix_standin_smoke.py
-- [ ] T004 Write failing tests in tests/plugins/platforms/matrix/test_quoted_reply.py for pointer classification, room-scoped lookup, text quotes with and without inline fallback, own and other authors, plain and encrypted edits from a matching sender and type, and rejection of mismatched edits (Q2, Q3, Q9; FR-001 to FR-004, FR-008 to FR-010, FR-013, FR-014)
-- [ ] T005 Create plugins/platforms/matrix/quoted_reply.py with the frozen `QuotedReply` from data-model.md, classification (R1), fetch, decryption and edit handling (R2-R4), and rendering per contracts/reply-context.md; bound lookup, decryption and name resolution by one 10 s deadline. Until T013, any lookup failure falls back to inline text if present
-- [ ] T006 Call the new module from `_build_inbound_event` in plugins/platforms/matrix/adapter.py after `_resolve_message_context`, and only for non-command replies; move the reply-fallback helpers and `_extract_reply_context` into quoted_reply.py with no shims, keeping adapter.py at or below 2,982 lines
+- [X] T003 Extend tests/fakes/platforms/matrix_standin.py with `GET /rooms/{room}/event/{event}`, bundled `m.replace` edits, redacted events, forced errors and delays; record each request; cover it in tests/e2e/core/platforms/test_matrix_standin_smoke.py
+- [X] T004 Write failing tests in tests/plugins/platforms/matrix/test_quoted_reply.py for pointer classification, room-scoped lookup, text quotes with and without inline fallback, own and other authors, plain and encrypted edits from a matching sender and type, and rejection of mismatched edits (Q2, Q3, Q9; FR-001 to FR-004, FR-008 to FR-010, FR-013, FR-014)
+- [X] T005 Create plugins/platforms/matrix/quoted_reply.py with the frozen `QuotedReply` from data-model.md, classification (R1), fetch, decryption and edit handling (R2-R4), and rendering per contracts/reply-context.md; bound lookup, decryption and name resolution by one 10 s deadline. Until T013, any lookup failure falls back to inline text if present
+- [X] T006 Call the new module from `_build_inbound_event` in plugins/platforms/matrix/adapter.py after `_resolve_message_context`, and only for non-command replies; move the reply-fallback helpers and `_extract_reply_context` into quoted_reply.py with no shims, keeping adapter.py at or below 2,982 lines
 
 ### Execution
 
@@ -51,7 +51,7 @@ documents. An executor working alone in a step is the integrator.
 
 **Independent Test**: Post an image in a thread, then a plain follow-up; no quote, media or event request results.
 
-- [ ] T007 [US3] Add tests in tests/plugins/platforms/matrix/test_quoted_reply.py that a compatibility pointer leaves reply fields unset and makes no event request, copied fallback text is still stripped, a deliberate quote of the same latest message works, and unauthorized, unmentioned and slash-command replies make no event request (Q4, Q8, Q11; FR-007, FR-012, FR-015); fix plugins/platforms/matrix/quoted_reply.py as needed
+- [X] T007 [US3] Add tests in tests/plugins/platforms/matrix/test_quoted_reply.py that a compatibility pointer leaves reply fields unset and makes no event request, copied fallback text is still stripped, a deliberate quote of the same latest message works, and unauthorized, unmentioned and slash-command replies make no event request (Q4, Q8, Q11; FR-007, FR-012, FR-015); fix plugins/platforms/matrix/quoted_reply.py as needed
 
 ### Execution
 
@@ -67,7 +67,7 @@ documents. An executor working alone in a step is the integrator.
 
 **Independent Test**: Quote the older of two messages with a pointer only; the model receives the older one.
 
-- [ ] T008 [US2] Add gateway-level tests in tests/plugins/platforms/matrix/test_quoted_reply.py that run the built event through `_prepend_inbound_reply_context` and check each text row of contracts/reply-context.md, in threads, the timeline and DMs; check that earlier history is unchanged (Q2, Q3; FR-002, FR-003, FR-009, FR-016); fix plugins/platforms/matrix/quoted_reply.py as needed
+- [X] T008 [US2] Add gateway-level tests in tests/plugins/platforms/matrix/test_quoted_reply.py that run the built event through `_prepend_inbound_reply_context` and check each text row of contracts/reply-context.md, in threads, the timeline and DMs; check that earlier history is unchanged (Q2, Q3; FR-002, FR-003, FR-009, FR-016); fix plugins/platforms/matrix/quoted_reply.py as needed
 
 ### Execution
 
@@ -83,10 +83,10 @@ documents. An executor working alone in a step is the integrator.
 
 **Independent Test**: Quote the first of two assistant images, in a thread and in the timeline; only the first is attached.
 
-- [ ] T009 [US1] Write failing tests in tests/plugins/platforms/matrix/test_quoted_reply.py for plain and encrypted quoted images from the assistant, the user and another member, with and without captions, and for replies that carry their own image; assert own media comes first and positions match the contract (Q1; FR-004, FR-005, FR-014)
-- [ ] T010 [US1] Attach quoted images in plugins/platforms/matrix/quoted_reply.py through the adapter's existing capped download and cache path, with `media_urls`, `media_types` and `media_filenames` kept aligned and no HTTP URL fallback
-- [ ] T011 [US1] Write P1 journeys in tests/e2e/core/platforms/test_matrix_quoted_reply.py against the stand-in with a vision-enabled fake model: image quote in and outside a thread, edited assistant answer, and ordinary thread message (Q1-Q4; SC-001 to SC-003, SC-006)
-- [ ] T012 [US1] Verifier: on frozen source, run the Matrix and gateway suites and `python scripts/check` from quickstart.md, then tests/e2e/core/platforms/test_matrix_quoted_reply.py; check failing-first evidence for T004, T008 and T009
+- [X] T009 [US1] Write failing tests in tests/plugins/platforms/matrix/test_quoted_reply.py for plain and encrypted quoted images from the assistant, the user and another member, with and without captions, and for replies that carry their own image; assert own media comes first and positions match the contract (Q1; FR-004, FR-005, FR-014)
+- [X] T010 [US1] Attach quoted images in plugins/platforms/matrix/quoted_reply.py through the adapter's existing capped download and cache path, with `media_urls`, `media_types` and `media_filenames` kept aligned and no HTTP URL fallback
+- [X] T011 [US1] Write P1 journeys in tests/e2e/core/platforms/test_matrix_quoted_reply.py against the stand-in with a vision-enabled fake model: image quote in and outside a thread, edited assistant answer, and ordinary thread message (Q1-Q4; SC-001 to SC-003, SC-006)
+- [X] T012 [US1] Verifier: on frozen source, run the Matrix and gateway suites and `python scripts/check` from quickstart.md, then tests/e2e/core/platforms/test_matrix_quoted_reply.py; check failing-first evidence for T004, T008 and T009
 
 ### Execution
 

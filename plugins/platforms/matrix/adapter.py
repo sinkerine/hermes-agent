@@ -76,9 +76,9 @@ from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, transcode_to_ogg_opus,
     SendResult, resolve_proxy_url, proxy_kwargs_for_aiohttp, safe_proxy_url_for_log, ssrf_redirect_guard, describe_proxy_error,
 )
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, clean_attachment_filename
 from gateway.platforms.helpers import ThreadParticipationTracker, hash_for_log
-from plugins.platforms.matrix import adapter_gallery, adapter_html, adapter_media, adapter_transport, event_dedup
+from plugins.platforms.matrix import adapter_gallery, adapter_html, adapter_media, adapter_transport, event_dedup, quoted_reply
 from plugins.platforms.matrix.adapter_commands import _normalize_matrix_bang_command
 from plugins.platforms.matrix.command_publisher import MatrixCommandDescriptionsMixin
 from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, download_mxc_capped, read_body_capped
@@ -132,47 +132,6 @@ def _matrix_voice_metadata_for_file(path: Path) -> dict[str, Any]:
             logger.debug("Matrix: failed to build voice waveform for %s", path, exc_info=True)
     return metadata
 
-# Reply fallback prefix: "> <@alice:example.org> quoted\n> more\n\nactual reply".
-_MATRIX_REPLY_FALLBACK_PILL_RE = re.compile(r"^>\s*<(@[^>]+)>\s*(.*)$")
-
-
-def _extract_reply_fallback(body: str) -> tuple[Optional[str], Optional[str]]:
-    """Return (quoted_text, author_mxid) from the inline reply fallback; author from the first-line pill."""
-    if not body or not body.startswith("> "):
-        return None, None
-    quoted_lines: list[str] = []
-    author_id: Optional[str] = None
-    for line in body.split("\n"):
-        if not line.startswith("> "):
-            break
-        content = line[2:]
-        if author_id is None:
-            pill_match = _MATRIX_REPLY_FALLBACK_PILL_RE.match(line)
-            if pill_match:
-                author_id = pill_match.group(1)
-                content = pill_match.group(2)  # drop the pill from the visible quote
-        quoted_lines.append(content)
-    quoted_text = "\n".join(quoted_lines).strip() or None
-    return quoted_text, author_id
-
-
-def _strip_reply_fallback(body: str) -> str:
-    """Strip the inline ``> quote\\n\\nreply`` fallback prefix; unchanged if absent."""
-    if not body or not body.startswith("> "):
-        return body
-    stripped = []
-    past_fallback = False
-    for line in body.split("\n"):
-        if not past_fallback:
-            if line.startswith("> ") or line == ">":
-                continue
-            past_fallback = True
-            if line == "":
-                continue
-        stripped.append(line)
-    return "\n".join(stripped) if stripped else body
-
-
 # Auth errcodes that genuinely require re-authentication (never retried).
 _MATRIX_PERMANENT_ERRCODES = frozenset({
     "m_unknown_token",
@@ -202,25 +161,6 @@ def _is_permanent_matrix_auth_error(exc: BaseException) -> bool:
     status = getattr(exc, "http_status", None)
     return isinstance(status, int) and status in (401, 403)
 
-
-def _split_reply_fallback(body: str) -> tuple[str, str]:
-    """Split ``> quote\\n\\nreply`` into ``(quote_block, reply_text)``; ``("", body)`` when absent.
-
-    The two halves always concatenate back to *body* verbatim (``quote + reply == body``), so
-    callers can transform one half and rebuild the body without disturbing the other. The blank
-    separator line belongs to the quote block. Used to keep the ``> <@user:srv>`` reply pill —
-    the only mention text in a reply-to-the-bot — out of whole-body rewrites.
-    """
-    if not body or not body.startswith("> "):
-        return "", body
-    lines = body.split("\n")
-    idx = 0
-    while idx < len(lines) and (lines[idx].startswith("> ") or lines[idx] == ">"):
-        idx += 1
-    if idx < len(lines) and lines[idx] == "":
-        idx += 1  # the blank line separating the quote from the reply belongs to the quote
-    head = "\n".join(lines[:idx])
-    return (head, "") if idx >= len(lines) else (head + "\n", "\n".join(lines[idx:]))
 
 
 @dataclass(frozen=True)
@@ -1912,13 +1852,10 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
                     event_id, thread_id)
                 return None
         if is_mentioned and self._require_mention:
-            # Strip the mention from the reply text only: the quote block carries the
-            # ``> <@bot:srv> ...`` reply pill, which _extract_reply_context parses later
-            # for reply_to_author_id. A whole-body replace rewrote the pill to ``> <>``
-            # and silently dropped the replied-to author (#111233). Only a real reply carries a
-            # pill; a hand-typed blockquote in a plain message is stripped whole as before.
+            # Preserve a generated reply pill for author extraction (#111233), but treat
+            # a user-typed blockquote as ordinary text when stripping the mention.
             if relates_to.get("m.in_reply_to"):
-                quote_block, reply_text = _split_reply_fallback(body)
+                quote_block, reply_text = quoted_reply.split_reply_fallback(body)
                 body = quote_block + self._strip_mention(reply_text)
             else:
                 body = self._strip_mention(body)
@@ -1949,22 +1886,6 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         self._background_read_receipt(room_id, event_id)
         return body, is_dm, chat_type, thread_id, display_name, source
 
-    async def _extract_reply_context(
-        self, room_id: str, body: str, relates_to: dict
-    ) -> tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]:
-        """Return (body, reply_to, reply_to_text, reply_to_author_id, reply_to_author_name). Captures
-        the inline reply fallback (``> <@user:srv> text\\n\\nreply``) BEFORE stripping it, so the
-        prompt layer can render "[Replying to: ...]" like Signal/Slack/Telegram."""
-        reply_to = (relates_to.get("m.in_reply_to") or {}).get("event_id")
-        reply_to_text = reply_to_author_id = reply_to_author_name = None
-        if reply_to and body.startswith("> "):
-            reply_to_text, reply_to_author_id = _extract_reply_fallback(body)
-            body = _strip_reply_fallback(body)
-            # Resolve the replied-to author's display name (falls back to localpart).
-            if reply_to_author_id:
-                reply_to_author_name = await self._get_display_name(room_id, reply_to_author_id)
-        return body, reply_to, reply_to_text, reply_to_author_id, reply_to_author_name
-
     async def _build_inbound_event(
         self, room_id: str, sender: str, event_id: str, body: str, source_content: dict, relates_to: dict,
         ctx: Optional[tuple] = None, **extra) -> Optional[MessageEvent]:
@@ -1977,8 +1898,9 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         if ctx is None:
             return None
         body, _is_dm, _chat_type, _thread_id, display_name, source = ctx
-        body, reply_to, reply_to_text, reply_to_author_id, reply_to_author_name = (
-            await self._extract_reply_context(room_id, body, relates_to))
+        quote_block = ""
+        if relates_to.get("m.in_reply_to"):
+            quote_block, body = quoted_reply.split_reply_fallback(body)
         media_msgtype = extra.pop("media_msgtype", None)
         if media_msgtype is None:
             # Re-normalize after reply stripping so ``> quoted\n\n!model`` is still a command.
@@ -1986,12 +1908,14 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
             extra["message_type"] = MessageType.COMMAND if body.startswith("/") else MessageType.TEXT
         elif _is_bare_media_filename(media_msgtype, body):
             body = ""  # transport filename, not user text
-        return MessageEvent(
+        event = MessageEvent(
             text=body, source=source, raw_message=source_content, message_id=event_id,
-            reply_to_message_id=reply_to, reply_to_text=reply_to_text, reply_to_author_id=reply_to_author_id,
-            reply_to_author_name=reply_to_author_name,
             # Top-level sender fields mirror source.* — downstream prompt code reads them.
             user_id=sender, user_name=display_name, **extra)
+        quote_id = quoted_reply.quoted_event_id(relates_to)
+        if quote_id and not event.is_command() and self._is_authorized_source(source):
+            await quoted_reply.apply_quoted_reply(self, event, room_id, quote_id, quote_block)
+        return event
 
     async def _try_secret_capture(
         self, room_id: str, sender: str, event_id: str, source_content: dict, relates_to: dict,
@@ -2109,7 +2033,8 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         media_urls = [cached_path] if cached_path else ([http_url] if http_url else None)
         msg_event = await self._build_inbound_event(
             room_id, sender, event_id, body, source_content, relates_to, ctx=ctx, message_type=msg_type,
-            media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype)
+            media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype,
+            media_filenames=[clean_attachment_filename(adapter_media.media_filename(source_content))] if media_urls else [])
         if msg_event is not None:
             await self.handle_message(msg_event)
 
@@ -2826,10 +2751,10 @@ class MatrixAdapter(MatrixCommandDescriptionsMixin, BasePlatformAdapter):
         return not body.startswith("/") and not self._content_mentions_bot(body, content)
 
     def _content_mentions_bot(self, body: str, content: dict) -> bool:
-        """``_is_bot_mentioned`` fed from an event's content (MSC3952 ``m.mentions`` is authoritative)."""
+        body, formatted_body = quoted_reply.mention_text(body, content, self._user_id)
         mentions = content.get("m.mentions") or {}
         return self._is_bot_mentioned(
-            body, content.get("formatted_body"), mentions.get("user_ids") if isinstance(mentions, dict) else None)
+            body, formatted_body, mentions.get("user_ids") if isinstance(mentions, dict) else None)
 
     def _user_localpart(self) -> str:
         """``@bot:server`` -> ``bot``; empty when the user ID has no server part."""

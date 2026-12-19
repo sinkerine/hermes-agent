@@ -55,6 +55,7 @@ def _make_adapter(require_mention=False, auto_thread=False, monkeypatch=None):
     adapter = MatrixAdapter(config)
     adapter._text_batch_delay_seconds = 0
     adapter.handle_message = AsyncMock()
+    adapter._authorization_check = lambda *_args, **_kwargs: True
     # Bypass mautrix state_store lookup — fall back to localpart.
     adapter._client = None
     # Stub the DM/identity lookup chain so we don't need a real mautrix
@@ -288,7 +289,7 @@ async def test_reply_with_explicit_mention_still_strips_it_from_reply_text(monke
 
     msg = adapter.handle_message.await_args.args[0]
     assert msg.reply_to_author_id == "@carol:example.org"
-    assert msg.reply_to_text == "original question"
+    assert msg.reply_to_text == "carol: original question"
     assert msg.text == "because reasons"
 
 

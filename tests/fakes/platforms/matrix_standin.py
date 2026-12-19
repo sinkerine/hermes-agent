@@ -40,6 +40,7 @@ class MatrixStandin(StandinServer):
         self.token = token
         self.bot_user_id = bot_user_id
         self._media: dict[str, bytes] = {}
+        self._event_delays: dict[tuple[str, str], float] = {}
         self._seq = 0
         self._rooms: dict[str, dict[str, Any]] = {}
         self._account_data: dict[tuple[str, str], dict[str, Any]] = {}
@@ -102,6 +103,10 @@ class MatrixStandin(StandinServer):
 
     def post_content(self, room_id: str, sender: str, content: dict) -> str:
         return self._append(room_id, sender, "m.room.message", content)
+
+    def set_event_delay(self, room_id: str, event_id: str, seconds: float) -> None:
+        with self._lock:
+            self._event_delays[room_id, event_id] = seconds
 
     def put_media(self, data: bytes, *, media_id: str | None = None) -> str:
         with self._lock:
@@ -168,6 +173,7 @@ class MatrixStandin(StandinServer):
             ("POST", "/v3/user/{user_id}/filter", "filter"),
             ("GET", "/v3/sync", "sync"),
             ("PUT", "/v3/rooms/{room_id}/send/{event_type}/{txn}", "send"),
+            ("GET", "/v3/rooms/{room_id}/event/{event_id}", "event"),
             ("GET", "/v3/rooms/{room_id}/state", "room_state"),
             ("PUT", "/v3/rooms/{room_id}/state/{event_type}/{state_key:.*}", "put_state"),
             ("GET", "/v3/rooms/{room_id}/state/{event_type}", "state"),
@@ -227,6 +233,34 @@ class MatrixStandin(StandinServer):
         if room is None:
             raise _MatrixError("M_NOT_FOUND", "Unknown room")
         return room
+
+    async def _api_event(self, params: dict[str, Any]) -> dict[str, Any]:
+        event_id = params["event_id"]
+        with self._lock:
+            delay = self._event_delays.get((params["room_id"], event_id), 0)
+        if delay:
+            await asyncio.sleep(delay)  # health: allow HX013 -- inject a configurable homeserver response delay
+        with self._lock:
+            room = self._room(params)
+            events = [*room["state"], *(event for _, event in room["timeline"])]
+            original = next((event for event in events if event["event_id"] == event_id), None)
+            if original is None:
+                raise _MatrixError("M_NOT_FOUND", "Unknown event")
+            result = copy.deepcopy(original)
+            redactions = {event["content"].get("redacts"): event for event in events
+                          if event["type"] == "m.room.redaction"}
+            if event_id in redactions:
+                result["content"] = {}
+                result["unsigned"] = {"redacted_because": copy.deepcopy(redactions[event_id])}
+                return result
+            for edit in reversed(events):
+                relation = edit["content"].get("m.relates_to", {})
+                if (relation.get("rel_type") == "m.replace" and relation.get("event_id") == event_id
+                        and edit["sender"] == original["sender"] and edit["type"] == original["type"]
+                        and edit["event_id"] not in redactions):
+                    result["unsigned"] = {"m.relations": {"m.replace": copy.deepcopy(edit)}}
+                    break
+            return result
 
     async def _api_media_download(self, params: dict[str, Any]) -> bytes:
         with self._lock:
