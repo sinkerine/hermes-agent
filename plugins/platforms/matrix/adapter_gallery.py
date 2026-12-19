@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 from gateway.platforms.event import MessageType, clean_attachment_filename
 from .adapter_media import IMAGE_EXT_BY_MIME, encrypted_file_keys, media_filename
+from .voice_mention import has_voice_marker
 from .media_download import MatrixMediaTooLarge
 
 if TYPE_CHECKING:
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 GALLERY_MSGTYPES: frozenset[str] = frozenset({"dm.filament.gallery", "m.gallery"})
 MAX_GALLERY_ITEMS = 60
+_MXC_URL_RE = re.compile(r"mxc://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/[A-Za-z0-9_-]+")
 _ITEM_KINDS = {
     "m.image": (MessageType.PHOTO, "image/png"),
     "m.video": (MessageType.VIDEO, "video/mp4"),
@@ -52,11 +54,11 @@ class GalleryParse:
     over_limit: int
 
 
-def _size_reason(max_media_bytes: int) -> str:
+def gallery_size_reason(max_media_bytes: int) -> str:
     return f"larger than the {max_media_bytes}-byte media limit"
 
 
-def _parse_item(item: object, position: int, max_media_bytes: int) -> GalleryItem | GallerySkip:
+def parse_media_item(item: object, position: int, max_media_bytes: int) -> GalleryItem | GallerySkip:
     if not isinstance(item, dict):
         return GallerySkip(position, "", "invalid media item")
     filename = clean_attachment_filename(media_filename(item))
@@ -65,10 +67,10 @@ def _parse_item(item: object, position: int, max_media_bytes: int) -> GalleryIte
         return GallerySkip(position, filename, "unsupported item type")
     encrypted = item.get("file")
     encrypted = encrypted if isinstance(encrypted, dict) else None
-    url = item.get("url") or (encrypted.get("url") if encrypted is not None else "")
+    url = encrypted.get("url") if encrypted is not None else item.get("url")
     if not url:
         return GallerySkip(position, filename, "no media URL")
-    if not isinstance(url, str) or not url.startswith("mxc://"):
+    if not isinstance(url, str) or not _MXC_URL_RE.fullmatch(url):
         return GallerySkip(position, filename, "not a Matrix media URL")
     info = item.get("info")
     info = info if isinstance(info, dict) else {}
@@ -77,12 +79,16 @@ def _parse_item(item: object, position: int, max_media_bytes: int) -> GalleryIte
     except (TypeError, ValueError, OverflowError):
         size = 0
     if size > max_media_bytes:
-        return GallerySkip(position, filename, _size_reason(max_media_bytes))
+        return GallerySkip(position, filename, gallery_size_reason(max_media_bytes))
     if encrypted is not None and encrypted_file_keys(encrypted) is None:
         return GallerySkip(position, filename, "missing decryption keys")
     kind, default_mime = _ITEM_KINDS[itemtype]
+    if kind == MessageType.AUDIO and has_voice_marker(item):
+        kind = MessageType.VOICE
     mime = info.get("mimetype")
-    mime = mime if isinstance(mime, str) and mime else default_mime
+    if not isinstance(mime, str) or not mime or (kind in {MessageType.PHOTO, MessageType.AUDIO, MessageType.VOICE}
+                                                and not mime.startswith(default_mime.split("/")[0] + "/")):
+        mime = default_mime
     return GalleryItem(position, itemtype, kind, filename, mime, url, encrypted)
 
 
@@ -92,7 +98,7 @@ def parse_gallery(content: dict, *, max_media_bytes: int) -> GalleryParse:
         return GalleryParse([], [], 0, 0)
     items, skipped = [], []
     for position, value in enumerate(raw[:MAX_GALLERY_ITEMS], 1):
-        parsed = _parse_item(value, position, max_media_bytes)
+        parsed = parse_media_item(value, position, max_media_bytes)
         (skipped if isinstance(parsed, GallerySkip) else items).append(parsed)
     return GalleryParse(items, skipped, len(raw), max(0, len(raw) - MAX_GALLERY_ITEMS))
 
@@ -138,34 +144,42 @@ def missing_items_note(total: int, missing: Sequence[GallerySkip], over_limit: i
     return note + "]"
 
 
+async def fetch_media_item(adapter: MatrixAdapter, event_id: str, item: GalleryItem) -> str | GallerySkip:
+    from mautrix.errors import DecryptionError
+
+    try:
+        data = await adapter._fetch_media_bytes(item.url, event_id, item.encrypted_file)
+        if not data:
+            return GallerySkip(item.position, item.filename, "download failed")
+        if len(data) > adapter._max_media_bytes:
+            return GallerySkip(item.position, item.filename, "too large")
+        try:
+            return await cache_gallery_item(data, item)
+        except ValueError:
+            if item.kind != MessageType.PHOTO:
+                raise
+            return GallerySkip(item.position, item.filename, "not a valid image")
+    except MatrixMediaTooLarge:
+        return GallerySkip(item.position, item.filename, "too large")
+    except DecryptionError:
+        return GallerySkip(item.position, item.filename, "could not be decrypted")
+    except Exception as exc:  # health: allow BLE001 -- transport or cache failures must not drop the message
+        logger.debug("Matrix media item %d unavailable (%s)", item.position, type(exc).__name__)
+        return GallerySkip(item.position, item.filename, "download failed")
+
+
 async def _fetch_gallery_items(
     adapter: MatrixAdapter, event_id: str, items: Sequence[GalleryItem],
 ) -> tuple[list[str], list[str], list[str], list[MessageType], list[GallerySkip]]:
     urls, types, names, kinds, missing = [], [], [], [], []
+    reasons = {"too large": gallery_size_reason(adapter._max_media_bytes),
+               "could not be decrypted": "download or decryption failed"}
     for item in items:
-        try:
-            data = await adapter._fetch_media_bytes(item.url, event_id, item.encrypted_file)
-            if data is None:
-                missing.append(GallerySkip(item.position, item.filename, "download failed"))
-                continue
-            if len(data) > adapter._max_media_bytes:
-                missing.append(GallerySkip(item.position, item.filename, _size_reason(adapter._max_media_bytes)))
-                continue
-            try:
-                path = await cache_gallery_item(data, item)
-            except ValueError:
-                if item.kind != MessageType.PHOTO:
-                    raise
-                missing.append(GallerySkip(item.position, item.filename, "not a valid image"))
-                continue
-        except MatrixMediaTooLarge:
-            missing.append(GallerySkip(item.position, item.filename, _size_reason(adapter._max_media_bytes)))
+        result = await fetch_media_item(adapter, event_id, item)
+        if isinstance(result, GallerySkip):
+            missing.append(GallerySkip(result.position, result.filename, reasons.get(result.reason, result.reason)))
             continue
-        except Exception:
-            logger.warning("Matrix gallery %s item %d failed", event_id, item.position, exc_info=True)
-            missing.append(GallerySkip(item.position, item.filename, "download or decryption failed"))
-            continue
-        urls.append(path)
+        urls.append(result)
         types.append(item.mimetype)
         names.append(item.filename)
         kinds.append(item.kind)

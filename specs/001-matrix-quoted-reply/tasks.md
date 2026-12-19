@@ -127,11 +127,11 @@ documents. An executor working alone in a step is the integrator.
 
 **Independent Test**: Quote one of each kind and check that its content reaches the matching existing handler.
 
-- [ ] T018 [US4] Write failing tests in tests/plugins/platforms/matrix/test_quoted_reply.py for voice (transcribed), audio file (not transcribed), document, video, gallery order and 60-item cap, partly failed gallery, and a reply with its own attachment (Q5, Q7; FR-006)
-- [ ] T019 [US4] Support these kinds in plugins/platforms/matrix/quoted_reply.py, reusing gallery parsing and fetching from plugins/platforms/matrix/adapter_gallery.py; set the message type as decided in research R6
-- [ ] T020 [US4] Add journeys to tests/e2e/core/platforms/test_matrix_quoted_reply.py for a quoted document and gallery, a deleted quote, and two quoted replies sent while the assistant is busy (Q5, Q6, Q10)
-- [ ] T021 [US4] Document quoted replies, supported attachments and unavailable quotes in website/docs/user-guide/messaging/matrix.md (FR-017)
-- [ ] T022 [US4] Verifier: on frozen source, run every command in quickstart.md, including tests/e2e/core/platforms/test_matrix_quoted_reply.py, and check failing-first evidence for T013, T014 and T018
+- [X] T018 [US4] Write failing tests in tests/plugins/platforms/matrix/test_quoted_reply.py for voice (transcribed), audio file (not transcribed), document, video, gallery order and 60-item cap, partly failed gallery, and a reply with its own attachment (Q5, Q7; FR-006)
+- [X] T019 [US4] Support these kinds in plugins/platforms/matrix/quoted_reply.py, reusing gallery parsing and fetching from plugins/platforms/matrix/adapter_gallery.py; set the message type as decided in research R6
+- [X] T020 [US4] Add journeys to tests/e2e/core/platforms/test_matrix_quoted_reply.py for a quoted document and gallery, a deleted quote, and two quoted replies sent while the assistant is busy (Q5, Q6, Q10)
+- [X] T021 [US4] Document quoted replies, supported attachments and unavailable quotes in website/docs/user-guide/messaging/matrix.md (FR-017)
+- [X] T022 [US4] Verifier: on frozen source, run every command in quickstart.md, including tests/e2e/core/platforms/test_matrix_quoted_reply.py, and check failing-first evidence for T013, T014 and T018
 
 ### Execution
 

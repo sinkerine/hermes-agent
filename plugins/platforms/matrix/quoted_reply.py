@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
-from plugins.platforms.matrix import adapter_media
-from plugins.platforms.matrix.media_download import MatrixMediaTooLarge
+from . import adapter_gallery, adapter_media
+from .voice_mention import has_voice_marker
 
 if TYPE_CHECKING:
     from plugins.platforms.matrix.adapter import MatrixAdapter
@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 # Reply fallback prefix: "> <@alice:example.org> quoted\n> more\n\nactual reply".
 _MATRIX_REPLY_FALLBACK_PILL_RE = re.compile(r"^> (?:\* )?<(@[^:<>\s]+:[^<>\s]+)>[ \t]*(.*)$")
 _MATRIX_HTML_REPLY_RE = re.compile(r"<mx-reply(?:\s[^>]*)?>.*?</mx-reply\s*>", re.IGNORECASE | re.DOTALL)
-_MATRIX_MEDIA_URL_RE = re.compile(r"mxc://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/[A-Za-z0-9_-]+")
 _QUOTE_LOOKUP_TIMEOUT_SECONDS = 10
 
 
@@ -195,63 +194,85 @@ async def _extract_reply_context(
                        text, content, unavailable)
 
 
-async def _download_quoted_image(
-    adapter: MatrixAdapter, quote: QuotedReply, filename: str, mimetype: str,
-) -> tuple[str | None, str | None]:
-    from mautrix.errors import DecryptionError
+_ATTACHMENT_DESCRIPTORS = {"m.image": "image", "m.audio": "audio", "m.video": "video", "m.file": "file"}
 
+
+def _attachment_descriptor(item: object, msgtype: object) -> str:
+    if msgtype == "m.audio" and isinstance(item, dict) and has_voice_marker(item):
+        return "voice"
+    return _ATTACHMENT_DESCRIPTORS.get(msgtype, "file") if isinstance(msgtype, str) else "file"
+
+
+def _quote_failure_reason(reason: str, max_media_bytes: int) -> str:
+    return {
+        "no media URL": "invalid URL",
+        "not a Matrix media URL": "invalid URL",
+        "missing decryption keys": "could not be decrypted",
+        "not a valid image": "download failed",
+        adapter_gallery.gallery_size_reason(max_media_bytes): "too large",
+    }.get(reason, reason)
+
+
+async def _attach_quoted_items(
+    adapter: MatrixAdapter, event: MessageEvent, quote_id: str, raw_items: list,
+    parsed: list[adapter_gallery.GalleryItem | adapter_gallery.GallerySkip], *, gallery: bool,
+) -> list[str]:
+    entries = {entry.position: entry for entry in parsed}
+    urls = list(event.media_urls or [])
+    types = list(event.media_types or [])
+    filenames = list(event.media_filenames)
+    descriptions, kinds = [], []
+    for position, raw in enumerate(raw_items, 1):
+        itemtype = raw.get("itemtype") if isinstance(raw, dict) else None
+        descriptor = _attachment_descriptor(raw, itemtype)
+        entry = entries.get(position)
+        if entry is None:
+            filename = clean_attachment_filename(adapter_media.media_filename(raw)) if isinstance(raw, dict) else ""
+            descriptions.append(f"[{descriptor} '{filename or descriptor}': unavailable, "
+                                f"beyond the {adapter_gallery.MAX_GALLERY_ITEMS}-item gallery limit]")
+            continue
+        filename = entry.filename or descriptor
+        result = await adapter_gallery.fetch_media_item(adapter, quote_id, entry) if isinstance(
+            entry, adapter_gallery.GalleryItem) else entry
+        if isinstance(result, adapter_gallery.GallerySkip):
+            reason = _quote_failure_reason(result.reason, adapter._max_media_bytes)
+            descriptions.append(f"[{descriptor} '{filename}': unavailable, {reason}]")
+            continue
+        urls.append(result)
+        types.append(entry.mimetype)
+        filenames.append(filename)
+        kinds.append(entry.kind)
+        descriptions.append(f"[{descriptor} '{filename}': attachment {len(urls)} of this message]")
+    if kinds:
+        event.media_urls = urls
+        event.media_types = types
+        event.media_filenames = filenames
+        if event.message_type == MessageType.TEXT:
+            kind = adapter_gallery.gallery_message_type(kinds) if gallery else kinds[0]
+            if kind != MessageType.VOICE:
+                event.message_type = kind
+    return descriptions
+
+
+async def _attach_quoted_media(adapter: MatrixAdapter, event: MessageEvent, quote: QuotedReply) -> str | None:
     content = quote.content or {}
-    encrypted_file = content.get("file")
-    encrypted_file = encrypted_file if isinstance(encrypted_file, dict) else None
-    url = encrypted_file.get("url") if encrypted_file is not None else content.get("url")
-    if not isinstance(url, str) or not _MATRIX_MEDIA_URL_RE.fullmatch(url):
-        return None, "invalid URL"
-    info = content.get("info")
-    try:
-        size = int(info.get("size") or 0) if isinstance(info, dict) else 0
-    except (ValueError, TypeError, OverflowError):
-        size = 0
-    if size > adapter._max_media_bytes:
-        return None, "too large"
-    if encrypted_file is not None and adapter_media.encrypted_file_keys(encrypted_file) is None:
-        return None, "could not be decrypted"
-    try:
-        path = await adapter._download_and_cache_media(
-            url, quote.event_id, encrypted_file, MessageType.PHOTO, mimetype, False, filename,
-        )
-    except MatrixMediaTooLarge:
-        return None, "too large"
-    except DecryptionError:
-        return None, "could not be decrypted"
-    except Exception as exc:  # health: allow BLE001 -- transport or cache failures must not drop the reply
-        logger.debug("Matrix quote image unavailable (%s)", type(exc).__name__)
-        return None, "download failed"
-    return (path, None) if path else (None, "download failed")
-
-
-async def _attach_quoted_image(adapter: MatrixAdapter, event: MessageEvent, quote: QuotedReply) -> str | None:
-    content = quote.content or {}
-    if content.get("msgtype") != "m.image":
+    msgtype = content.get("msgtype")
+    if not isinstance(msgtype, str):
         return quote.text
-    raw_filename = adapter_media.media_filename(content)
-    filename = clean_attachment_filename(raw_filename) or "image"
-    caption = quote.text if quote.text != raw_filename else None
-    info = content.get("info")
-    mimetype = info.get("mimetype") if isinstance(info, dict) else None
-    mimetype = mimetype if isinstance(mimetype, str) and mimetype.startswith("image/") else "image/png"
-    path, reason = await _download_quoted_image(adapter, quote, filename, mimetype)
-    if path is None:
-        description = f"[image '{filename}': unavailable, {reason}]"
-        return f"{caption}\n{description}" if caption else description
-    own_urls = event.media_urls or []
-    position = len(own_urls) + 1
-    event.media_urls = [*own_urls, path]
-    event.media_types = [*(event.media_types or []), mimetype]
-    event.media_filenames = [*event.media_filenames, filename]
-    if event.message_type == MessageType.TEXT:
-        event.message_type = MessageType.PHOTO
-    description = f"[image '{filename}': attachment {position} of this message]"
-    return f"{caption}\n{description}" if caption else description
+    if msgtype in adapter_gallery.GALLERY_MSGTYPES:
+        parsed = adapter_gallery.parse_gallery(content, max_media_bytes=adapter._max_media_bytes)
+        if not parsed.total:
+            return "\n".join(filter(None, (quote.text, adapter_gallery.missing_items_note(0, [], 0))))
+        descriptions = await _attach_quoted_items(adapter, event, quote.event_id, content["itemtypes"],
+                                                 [*parsed.items, *parsed.skipped], gallery=True)
+        return "\n".join(filter(None, (quote.text, *descriptions)))
+    if msgtype not in _ATTACHMENT_DESCRIPTORS:
+        return quote.text
+    raw = {**content, "itemtype": msgtype, "body": quote.text}
+    entry = adapter_gallery.parse_media_item(raw, 1, adapter._max_media_bytes)
+    descriptions = await _attach_quoted_items(adapter, event, quote.event_id, [raw], [entry], gallery=False)
+    caption = quote.text if quote.text != adapter_media.media_filename(raw) else None
+    return "\n".join(filter(None, (caption, *descriptions)))
 
 
 async def apply_quoted_reply(
@@ -262,7 +283,7 @@ async def apply_quoted_reply(
     event.reply_to_author_id = quote.author_id
     event.reply_to_author_name = quote.author_name
     event.reply_to_is_own_message = quote.is_own
-    text = await _attach_quoted_image(adapter, event, quote)
+    text = await _attach_quoted_media(adapter, event, quote)
     if text:
         event.reply_to_text = f"{quote.author_name}: {text}" if quote.author_name and not quote.is_own else text
     if quote.unavailable:

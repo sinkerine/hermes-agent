@@ -383,6 +383,23 @@ group_sessions_per_user: true
 
 - `group_sessions_per_user: true` keeps each participant's context isolated inside shared rooms
 
+### Quoted replies
+
+Use Matrix’s reply action in the room timeline or inside a thread to give Hermes
+context from the specific message you replied to. Ordinary thread messages do
+not quote the preceding message. Hermes can read quoted text, images, voice
+messages, audio files, documents, videos, and galleries. Quoted attachments
+follow any attachments in your reply, with the same `MATRIX_MAX_MEDIA_BYTES`
+per-file limit and a maximum of 60 items per quoted gallery.
+
+A text reply to a voice message can trigger transcription; a text reply to a
+plain audio file does not. Mixed attachments follow the reply’s normal routing:
+image, video, and voice replies can transcribe audio, while document and audio
+replies keep audio as files. If a message was deleted or cannot be read, or if an
+attachment cannot be loaded, Hermes can still answer your reply and indicates
+what was unavailable. Existing mention rules still apply, and slash commands
+ignore quoted context.
+
 ### Start the Gateway
 
 Once configured, start the Matrix gateway:

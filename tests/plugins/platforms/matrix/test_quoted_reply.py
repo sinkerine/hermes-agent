@@ -431,3 +431,177 @@ async def test_reply_mention_gate_ignores_mentions_inside_generated_fallback(ada
     else:
         assert event is None
         request.assert_not_awaited()
+
+
+async def _prepare_media_prompt(event, monkeypatch):
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
+    runner.adapters = {}
+    monkeypatch.setattr(runner, '_decide_image_input_mode', lambda **kwargs: 'native')
+    transcribe = AsyncMock(return_value=('Quoted audio transcript', '[Quoted audio transcript]'))
+    monkeypatch.setattr(runner, '_transcribe_one_clip', transcribe)
+    prompt = await runner._prepare_inbound_message_text(event=event, source=event.source, history=[])
+    return prompt, transcribe
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('encrypted', [False, True], ids=['plain', 'encrypted'])
+@pytest.mark.parametrize(('msgtype', 'kind', 'filename', 'mime', 'expected_type'), [
+    ('m.audio', 'voice', 'memo.ogg', 'audio/ogg', MessageType.TEXT),
+    ('m.audio', 'audio', 'recording.ogg', 'audio/ogg', MessageType.AUDIO),
+    ('m.file', 'file', 'notes.txt', 'text/plain', MessageType.DOCUMENT),
+    ('m.video', 'video', 'clip.mp4', 'video/mp4', MessageType.VIDEO),
+], ids=['voice', 'audio', 'file', 'video'])
+async def test_quoted_single_media_gateway_prompt(adapter, monkeypatch, encrypted, msgtype, kind,
+                                                  filename, mime, expected_type):
+    data = b'quoted attachment bytes'
+    content = {'msgtype': msgtype, 'body': 'A caption' if encrypted else filename,
+               'filename': filename, 'info': {'mimetype': mime}}
+    if kind == 'voice':
+        content['org.matrix.msc3245.voice'] = {}
+    if encrypted:
+        served, file = crypto.encrypt_attachment(data)
+        content['file'] = {**file.serialize(), 'url': 'mxc://example.org/quoted'}
+    else:
+        served = data
+        content['url'] = 'mxc://example.org/quoted'
+    adapter._client.api.request.return_value = matrix_event(BOT, content=content)
+    download = AsyncMock(return_value=served)
+    monkeypatch.setattr('plugins.platforms.matrix.adapter.download_mxc_capped', download)
+
+    event = await deliver(adapter)
+    assert event.message_type == expected_type
+    assert event.media_filenames == [filename]
+    assert event.media_types == [mime]
+    assert [Path(path).read_bytes() for path in event.media_urls] == [data]
+    description = f"[{kind} '{filename}': attachment 1 of this message]"
+    assert event.reply_to_text == (f'A caption\n{description}' if encrypted else description)
+    download.assert_awaited_once()
+    prompt, transcribe = await _prepare_media_prompt(event, monkeypatch)
+    assert description in prompt
+    if kind == 'voice':
+        assert 'Quoted audio transcript' in prompt
+        transcribe.assert_awaited_once()
+        assert transcribe.await_args.args[0] == event.media_urls[0]
+    else:
+        transcribe.assert_not_awaited()
+        assert Path(event.media_urls[0]).name in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('own_type', 'own_name', 'own_mime', 'own_data', 'voice', 'expected_type'), [
+    ('m.file', 'own.txt', 'text/plain', b'own document', True, MessageType.DOCUMENT),
+    ('m.image', 'own.png', 'image/png', PNG_OWN, False, MessageType.PHOTO),
+], ids=['document-with-voice', 'image-with-audio'])
+async def test_quoted_audio_with_own_media_gateway_prompt(adapter, monkeypatch, own_type, own_name,
+                                                         own_mime, own_data, voice, expected_type):
+    quote = {'msgtype': 'm.audio', 'body': 'quoted.ogg', 'url': 'mxc://example.org/quoted'}
+    if voice:
+        quote['org.matrix.msc3245.voice'] = {}
+    adapter._client.api.request.return_value = matrix_event(BOT, content=quote)
+    download = AsyncMock(side_effect=lambda client, url, limit: own_data if url.endswith('/own') else b'quoted audio')
+    monkeypatch.setattr('plugins.platforms.matrix.adapter.download_mxc_capped', download)
+
+    event = await deliver(adapter, msgtype=own_type, filename=own_name, url='mxc://example.org/own',
+                          info={'mimetype': own_mime})
+    assert event.message_type == expected_type
+    assert event.media_filenames == [own_name, 'quoted.ogg']
+    assert event.media_types == [own_mime, 'audio/ogg']
+    assert [Path(path).read_bytes() for path in event.media_urls] == [own_data, b'quoted audio']
+    kind = 'voice' if voice else 'audio'
+    assert event.reply_to_text == f"[{kind} 'quoted.ogg': attachment 2 of this message]"
+    prompt, transcribe = await _prepare_media_prompt(event, monkeypatch)
+    assert event.reply_to_text in prompt
+    if voice:
+        transcribe.assert_not_awaited()
+        assert own_name in prompt and Path(event.media_urls[1]).name in prompt
+    else:
+        transcribe.assert_awaited_once()
+        assert transcribe.await_args.args[0] == event.media_urls[1]
+        assert 'Quoted audio transcript' in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('msgtype', ['dm.filament.gallery', 'm.gallery'])
+async def test_quoted_gallery_order_limit_partial_failure_and_caption(adapter, monkeypatch, msgtype):
+    items = [{'itemtype': 'm.file', 'body': f'{idx}.txt', 'url': f'mxc://example.org/file{idx}'}
+             for idx in range(1, 62)]
+    items[1] = {'itemtype': 'm.image', 'body': 'missing.png', 'url': 'https://example.org/private'}
+    served, file = crypto.encrypt_attachment(b'file3')
+    del items[2]['url']
+    items[2]['file'] = {**file.serialize(), 'url': 'mxc://example.org/file3'}
+    adapter._client.api.request.return_value = matrix_event(BOT, content={
+        'msgtype': msgtype, 'body': 'Shared caption', 'itemtypes': items,
+    })
+
+    def download_item(client, url, limit):
+        name = url.rsplit('/', 1)[-1]
+        if name == 'file4':
+            raise ConnectionError('private URL and key')
+        return served if name == 'file3' else name.encode()
+
+    download = AsyncMock(side_effect=download_item)
+    monkeypatch.setattr('plugins.platforms.matrix.adapter.download_mxc_capped', download)
+    event = await deliver(adapter)
+    numbers = [1, 3, *range(5, 61)]
+    assert event.message_type == MessageType.DOCUMENT
+    assert event.media_filenames == [f'{idx}.txt' for idx in numbers]
+    assert event.media_types == ['application/octet-stream'] * len(numbers)
+    assert [Path(path).read_bytes() for path in event.media_urls] == [f'file{idx}'.encode() for idx in numbers]
+    assert [call.args[1] for call in download.await_args_list] == [
+        f'mxc://example.org/file{idx}' for idx in [1, *range(3, 61)]
+    ]
+    lines = event.reply_to_text.splitlines()
+    assert lines[:6] == ['Shared caption', "[file '1.txt': attachment 1 of this message]",
+                         "[image 'missing.png': unavailable, invalid URL]",
+                         "[file '3.txt': attachment 2 of this message]",
+                         "[file '4.txt': unavailable, download failed]",
+                         "[file '5.txt': attachment 3 of this message]"]
+    assert lines[-2:] == [f"[file '60.txt': attachment {len(numbers)} of this message]",
+                          "[file '61.txt': unavailable, beyond the 60-item gallery limit]"]
+    assert lines.count('Shared caption') == 1
+    prompt, transcribe = await _prepare_media_prompt(event, monkeypatch)
+    transcribe.assert_not_awaited()
+    assert "[file '3.txt': attachment 2 of this message]" in prompt
+
+
+@pytest.mark.asyncio
+async def test_quoted_audio_only_gallery_is_not_transcribed(adapter, monkeypatch):
+    adapter._client.api.request.return_value = matrix_event(BOT, content={
+        'msgtype': 'm.gallery', 'body': 'Recordings', 'itemtypes': [
+            {'itemtype': 'm.audio', 'body': 'recording.ogg', 'url': 'mxc://example.org/recording'},
+        ],
+    })
+    monkeypatch.setattr('plugins.platforms.matrix.adapter.download_mxc_capped', AsyncMock(return_value=b'audio'))
+    event = await deliver(adapter)
+    assert event.message_type == MessageType.DOCUMENT
+    assert event.media_types == ['audio/ogg']
+    prompt, transcribe = await _prepare_media_prompt(event, monkeypatch)
+    assert "[audio 'recording.ogg': attachment 1 of this message]" in prompt
+    assert Path(event.media_urls[0]).name in prompt
+    transcribe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('msgtype', ['m.location', 'm.emote', 'm.notice', 'm.unknown'])
+async def test_quoted_non_media_keeps_its_text(adapter, msgtype):
+    adapter._client.api.request.return_value = matrix_event(content={'msgtype': msgtype, 'body': 'Keep this text'})
+    event = await deliver(adapter)
+    assert event.reply_to_text == 'Bob: Keep this text'
+    assert event.message_type == MessageType.TEXT
+    assert not event.media_urls
+
+
+@pytest.mark.asyncio
+async def test_quoted_file_when_own_media_has_no_cache_or_url(adapter, monkeypatch):
+    adapter._client.api.request.return_value = matrix_event(BOT, content={
+        'msgtype': 'm.file', 'body': f'> <{BOB}> older message\n\nnotes.txt',
+        'm.relates_to': relation(), 'url': 'mxc://example.org/quoted',
+    })
+    monkeypatch.setattr('plugins.platforms.matrix.adapter.download_mxc_capped', AsyncMock(return_value=b'notes'))
+    event = await deliver(adapter, msgtype='m.video', filename='own.mp4')
+    assert event.message_type == MessageType.VIDEO
+    assert event.media_filenames == ['notes.txt']
+    assert event.media_types == ['application/octet-stream']
+    assert [Path(path).read_bytes() for path in event.media_urls] == [b'notes']
+    assert event.reply_to_text == "[file 'notes.txt': attachment 1 of this message]"

@@ -104,6 +104,15 @@ class MatrixStandin(StandinServer):
     def post_content(self, room_id: str, sender: str, content: dict) -> str:
         return self._append(room_id, sender, "m.room.message", content)
 
+    def post_batch(self, room_id: str, sender: str, contents: list[dict]) -> None:
+        """Publish all messages before the next sync can read the timeline."""
+        with self._lock:
+            for content in contents:
+                self.post_content(room_id, sender, content)
+
+    def redact(self, room_id: str, event_id: str) -> str:
+        return self._append(room_id, self.bot_user_id, "m.room.redaction", {"redacts": event_id})
+
     def set_event_delay(self, room_id: str, event_id: str, seconds: float) -> None:
         with self._lock:
             self._event_delays[room_id, event_id] = seconds
